@@ -24,3 +24,5 @@ The installer verifies your existing FluidAudio model or downloads about 461 MiB
 Quit Presspeech if it's running. Open Dotto's menu bar icon and grant **Microphone**, **Input Monitoring**, and **Accessibility** when prompted. Reopen Dotto if macOS asks.
 
 Each transcript replaces the clipboard. If you switch windows before Dotto finishes, press **Command-V** to paste it yourself.
+
+If a permission looks enabled after an update but Dotto still asks for it, macOS may remember the previous build. Quit Dotto, select its entry in the affected **Privacy & Security** pane, click **−**, then add `~/Applications/Dotto.app` with **+** and reopen it.
