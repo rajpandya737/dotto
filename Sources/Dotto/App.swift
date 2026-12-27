@@ -16,6 +16,7 @@ final class App: NSObject, NSApplicationDelegate {
     private let microphone = Microphone()
     private let recognizer = Recognizer()
     private let shortcut = Shortcut()
+    private let bubble = RecordingBubble()
     private var session = Session()
     private var destination: Destination?
     private var modelReady = false
@@ -147,6 +148,7 @@ final class App: NSObject, NSApplicationDelegate {
         watchdog?.cancel()
         watchdog = nil
         if session.finish(session.id) { microphone.cancel(session.id) }
+        bubble.hide()
         destination = nil
     }
 
@@ -157,8 +159,9 @@ final class App: NSObject, NSApplicationDelegate {
             guard Access.missing == nil else { updateReadiness(); return }
             guard let id = session.press() else { return }
             display("Opening microphone…", "circle.dotted")
-            microphone.start(id, ready: { [weak self] in
+            microphone.start(id, ready: { [weak self] samples in
                 guard let self, session.id == id, session.phase == .holding else { return }
+                bubble.listen(to: samples)
                 display("Listening", "record.circle.fill", recording: true)
             }, failed: { [weak self] in
                 guard let self, session.id == id, session.phase == .holding || session.phase == .draining else { return }
@@ -175,6 +178,7 @@ final class App: NSObject, NSApplicationDelegate {
             }
         case .up:
             guard let id = session.release() else { return }
+            bubble.release()
             watchdog?.cancel()
             watchdog = nil
             display("Transcribing…", "ellipsis.circle")
@@ -191,6 +195,7 @@ final class App: NSObject, NSApplicationDelegate {
             guard session.beginDecoding(id) else { return }
             let text = try await recognizer.transcribe(samples)
             guard session.finish(id) else { return }
+            bubble.hide()
             defer { destination = nil }
             guard !text.isEmpty else { display("No speech detected. Try again.", "exclamationmark.circle"); return }
             switch Destination.deliver(text, to: destination) {
@@ -200,6 +205,7 @@ final class App: NSObject, NSApplicationDelegate {
             }
         } catch {
             guard session.finish(id) else { return }
+            bubble.hide()
             destination = nil
             display(error is MicError ? "No usable audio. Try again." : "Transcription failed. Try again.",
                     "exclamationmark.circle")

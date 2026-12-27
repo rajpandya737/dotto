@@ -20,7 +20,8 @@ final class Microphone: @unchecked Sendable {
         init(id: UInt64) { self.id = id }
     }
 
-    func start(_ id: UInt64, ready: @escaping Callback, failed: @escaping Callback) {
+    func start(_ id: UInt64, ready: @escaping @MainActor @Sendable (Samples) -> Void,
+               failed: @escaping Callback) {
         queue.async { [self] in
             close()
             let current = Stream(id: id)
@@ -42,7 +43,7 @@ final class Microphone: @unchecked Sendable {
                     self?.cancel(id)
                     DispatchQueue.main.async { failed() }
                 }
-                DispatchQueue.main.async { ready() }
+                DispatchQueue.main.async { ready(sink) }
             } catch {
                 close()
                 DispatchQueue.main.async { failed() }
@@ -146,6 +147,15 @@ final class Samples: @unchecked Sendable {
             samples.append(contentsOf: values)
             peak = max(peak, level)
             lastBuffer = time
+        }
+    }
+
+    /// The UI reads a bounded copy. A stalled or retired tap must not leave a frozen waveform.
+    func recentFrames(count: Int) -> [Float] {
+        lock.withLock {
+            guard !closed, !failed, samples.count >= count,
+                  ProcessInfo.processInfo.systemUptime - lastBuffer < 0.15 else { return [] }
+            return Array(samples.suffix(count))
         }
     }
 

@@ -1,6 +1,10 @@
 # Dotto
 
-Dotto is a menu bar dictation app for Apple silicon Macs. Hold **Right Option**, speak when the dot turns red, then release to paste into the original text field. Dotto runs Parakeet TDT v3 locally through FluidAudio and Core ML. It saves no audio or transcript history.
+Dotto is a menu bar dictation app for Apple silicon Macs. Hold **Right Option** and speak when the red dot appears. The bars in the floating bubble react to your voice. Release the key to paste into the original text field.
+
+<img src="Docs/recording.gif" width="224" alt="The recording bubble responds to speech, then shows Transcribing.">
+
+Dotto runs Parakeet TDT v3 locally through FluidAudio and Core ML. It saves no audio or transcript history.
 
 ## Install
 
