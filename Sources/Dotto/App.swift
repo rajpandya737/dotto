@@ -12,7 +12,7 @@ enum Dotto {
 }
 
 @MainActor
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let microphone = Microphone()
     private let recognizer = Recognizer()
     private let shortcut = Shortcut()
@@ -22,10 +22,10 @@ final class App: NSObject, NSApplicationDelegate {
     private var modelReady = false
     private var modelFailed = false
     private var sleeping = false
-    private var enabled = false
     private var watchdog: Task<Void, Never>?
     private var permissionCheck: Timer?
-    private var conflictShown = false
+    private let shortcutMenu = ShortcutMenu()
+    private let reminder = NSMenuItem(title: "Use a different shortcut from Presspeech", action: nil, keyEquivalent: "")
 
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let message = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -33,10 +33,15 @@ final class App: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(message)
         grant.target = self
         grant.isHidden = true
         menu.addItem(grant)
+        shortcutMenu.choose = { [weak self] key in self?.changeShortcut(to: key) }
+        menu.addItem(shortcutMenu.item)
+        reminder.isHidden = true
+        menu.addItem(reminder)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Dotto", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -47,9 +52,6 @@ final class App: NSObject, NSApplicationDelegate {
         }
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(resume(_:)), name: name, object: nil)
-        }
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            center.addObserver(self, selector: #selector(appChanged(_:)), name: name, object: nil)
         }
         updateReadiness()
         Task {
@@ -63,8 +65,9 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func display(_ text: String = "Hold Right Option to dictate", _ symbol: String = "dot.circle",
+    private func display(_ status: String? = nil, _ symbol: String = "dot.circle",
                          recording: Bool = false) {
+        let text = status ?? "Hold \(shortcut.key.title) to dictate"
         message.title = text
         item.button?.toolTip = text
         item.button?.setAccessibilityLabel("Dotto. " + text)
@@ -74,31 +77,34 @@ final class App: NSObject, NSApplicationDelegate {
         item.button?.contentTintColor = recording ? .systemRed : nil
     }
 
-    private static let conflicts = ["com.local.presspeech", "com.rajpandya.presspeech"]
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        shortcutMenu.update(selected: shortcut.key, available: session.phase == .idle && !shortcut.held)
+        reminder.isHidden = !NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier == "com.local.presspeech" || $0.bundleIdentifier == "com.rajpandya.presspeech"
+        }
+    }
+
+    private func changeShortcut(to key: TriggerKey) {
+        guard session.phase == .idle, !shortcut.held else { return }
+        if Access.missing(for: key) != nil { disable() }
+        if !shortcut.select(key) {
+            let alert = NSAlert()
+            alert.messageText = "Couldn’t use \(key.title)"
+            alert.informativeText = "Another shortcut may already use that key. Dotto kept \(shortcut.key.title)."
+            alert.runModal()
+        }
+        updateReadiness()
+    }
 
     private func updateReadiness() {
         guard !sleeping else { return }
         permissionCheck?.invalidate()
         permissionCheck = nil
         grant.isHidden = true
-        if NSWorkspace.shared.runningApplications.contains(where: {
-            Self.conflicts.contains($0.bundleIdentifier ?? "")
-        }) {
-            disable()
-            display("Quit Presspeech to use Right Option", "pause.circle")
-            if !conflictShown {
-                conflictShown = true
-                let alert = NSAlert()
-                alert.messageText = "Right Option is in use"
-                alert.informativeText = "Quit Presspeech to start Dotto. Dotto will wait here in the menu bar."
-                alert.addButton(withTitle: "OK")
-                NSApp.activate(ignoringOtherApps: true)
-                alert.runModal()
-            }
-        } else if modelFailed {
+        if modelFailed {
             disable()
             display("Couldn’t load Parakeet v3. Check the local model and reopen Dotto.", "exclamationmark.circle")
-        } else if let missing = Access.missing {
+        } else if let missing = Access.missing(for: shortcut.key) {
             disable()
             display("Dotto needs " + missing.rawValue, "exclamationmark.circle")
             grant.title = "Enable " + missing.rawValue + "…"
@@ -108,20 +114,16 @@ final class App: NSObject, NSApplicationDelegate {
             }
         } else if !modelReady {
             display("Loading Parakeet…", "ellipsis.circle")
-        } else if !enabled {
-            enabled = shortcut.start()
-            if enabled { display() }
-            else { display("Reopen Dotto after granting Input Monitoring", "exclamationmark.circle") }
+        } else if shortcut.start() {
+            if session.phase == .idle { display() }
+        } else if shortcut.key.isFunctionKey {
+            display("\(shortcut.key.title) unavailable. Choose another shortcut.", "exclamationmark.circle")
+        } else {
+            display("Reopen Dotto after granting Input Monitoring", "exclamationmark.circle")
         }
     }
 
-    @objc private func allow() { Access.missing?.request() }
-
-    @objc private func appChanged(_ notification: Notification) {
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              Self.conflicts.contains(app.bundleIdentifier ?? "") else { return }
-        DispatchQueue.main.async { [weak self] in self?.updateReadiness() }
-    }
+    @objc private func allow() { Access.missing(for: shortcut.key)?.request() }
 
     @objc private func suspend(_ notification: Notification) {
         sleeping = true
@@ -139,8 +141,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     private func disable() {
-        if enabled { shortcut.stop() }
-        enabled = false
+        shortcut.stop()
         cancel()
     }
 
@@ -153,10 +154,10 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     private func handle(_ event: Shortcut.Event) {
-        guard enabled else { return }
+        guard shortcut.isActive else { return }
         switch event {
         case .down:
-            guard Access.missing == nil else { updateReadiness(); return }
+            guard Access.missing(for: shortcut.key) == nil else { updateReadiness(); return }
             guard let id = session.press() else { return }
             display("Opening microphone…", "circle.dotted")
             microphone.start(id, ready: { [weak self] samples in
@@ -166,7 +167,7 @@ final class App: NSObject, NSApplicationDelegate {
             }, failed: { [weak self] in
                 guard let self, session.id == id, session.phase == .holding || session.phase == .draining else { return }
                 cancel()
-                display("Microphone unavailable. Hold Right Option to retry.", "exclamationmark.circle")
+                display("Microphone unavailable. Hold \(shortcut.key.title) to retry.", "exclamationmark.circle")
             })
             // The microphone starts on its own queue while we identify the destination.
             destination = Destination.current()

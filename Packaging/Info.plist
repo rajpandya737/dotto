@@ -16,9 +16,9 @@
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Dotto records your dictation while you hold Right Option and briefly after release to capture the last word. Speech stays on this Mac.</string>
+    <string>Dotto records while you hold your dictation key and briefly after release to capture the last word. Speech stays on this Mac.</string>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>Dotto listens for Right Option presses and releases while you work in other apps.</string>
+    <string>Dotto listens for your selected modifier key while you work in other apps.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>Dotto checks that you are still in the original window and pastes your dictation.</string>
 </dict>

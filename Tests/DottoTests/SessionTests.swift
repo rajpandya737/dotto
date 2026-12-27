@@ -1,6 +1,5 @@
 import AppKit
 import AVFoundation
-import IOKit
 import Testing
 @testable import Dotto
 
@@ -47,15 +46,6 @@ struct SessionTests {
         #expect((EndOfSpeech.finished(elapsed: 0.1, hasNewAudio: true, rms: 0.001, peak: 0.5)))
         #expect(!(EndOfSpeech.finished(elapsed: 0.1, hasNewAudio: true, rms: 0.2, peak: 0.5)))
         #expect((EndOfSpeech.finished(elapsed: 0.4, hasNewAudio: false, rms: 0.2, peak: 0.5)))
-    }
-
-    @Test @MainActor func testRightOptionIndependentOfLeft() {
-        let right = CGEventFlags(rawValue: UInt64(NX_DEVICERALTKEYMASK))
-        let left = CGEventFlags(rawValue: UInt64(NX_DEVICELALTKEYMASK))
-        #expect((Shortcut.rightOptionDown([right, .maskAlternate])))
-        #expect((Shortcut.rightOptionDown([left, right, .maskAlternate])))
-        #expect(!(Shortcut.rightOptionDown([left, .maskAlternate])))
-        #expect(!(Shortcut.rightOptionDown([])))
     }
 
     @Test @MainActor func testUnverifiedTargetUsesPrivateBoardWithoutPostingKeys() {

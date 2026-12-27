@@ -7,9 +7,9 @@ enum Access: String {
     case input = "Input Monitoring"
     case accessibility = "Accessibility"
 
-    static var missing: Access? {
+    static func missing(for key: TriggerKey) -> Access? {
         if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { return .mic }
-        if !CGPreflightListenEventAccess() { return .input }
+        if !key.isFunctionKey && !CGPreflightListenEventAccess() { return .input }
         if !AXIsProcessTrusted() || !CGPreflightPostEventAccess() { return .accessibility }
         return nil
     }
