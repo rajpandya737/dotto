@@ -26,7 +26,8 @@ Inspired by [Presspeech](https://github.com/rcourtman/presspeech), Dotto uses th
 Dotto 1.0.0 is a source-only release for Apple silicon Macs running macOS 14 or later. You'll need Swift 6. If you need the Apple command line tools, run `xcode-select --install` first.
 
 ```sh
-git clone --branch v1.0.0 https://github.com/rajpandya737/dotto.git &&
+git clone https://github.com/rajpandya737/dotto.git &&
+  git -C dotto checkout -q --detach v1.0.0 &&
   ./dotto/install.sh && open ~/Applications/Dotto.app
 ```
 
