@@ -1,0 +1,22 @@
+# Dotto
+
+Dotto is a menu bar dictation app for Apple silicon Macs. Hold **Right Option**, speak when the dot turns red, then release to paste into the original text field. Dotto runs Parakeet TDT v3 locally through FluidAudio and Core ML. It saves no audio or transcript history.
+
+## Install
+
+Use macOS 14 or later with Swift 6. If you need the Apple command line tools, run `xcode-select --install` first.
+
+```sh
+git clone https://github.com/rajpandya737/dotto.git
+cd dotto
+./install.sh
+open ~/Applications/Dotto.app
+```
+
+The installer verifies your existing FluidAudio model or downloads about 461 MiB from Hugging Face if it's missing. Dictation works offline. To update, quit Dotto, run `git pull`, then rerun `./install.sh`.
+
+## First use
+
+Quit Presspeech if it's running. Open Dotto's menu bar icon and grant **Microphone**, **Input Monitoring**, and **Accessibility** when prompted. Reopen Dotto if macOS asks.
+
+Each transcript replaces the clipboard. If you switch windows before Dotto finishes, press **Command-V** to paste it yourself.
