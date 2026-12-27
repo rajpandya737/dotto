@@ -13,6 +13,7 @@ cp "$bin" "$app/Contents/MacOS/Dotto"
 cp Packaging/Info.plist "$app/Contents/"
 cp Packaging/Presspeech-LICENSE "$app/Contents/Resources/"
 cp .build/checkouts/FluidAudio/LICENSE "$app/Contents/Resources/FluidAudio-LICENSE"
+cp -R .build/checkouts/FluidAudio/ThirdPartyLicenses "$app/Contents/Resources/"
 swift Packaging/Icon.swift "$stage/Dotto.iconset"
 iconutil -c icns "$stage/Dotto.iconset" -o "$app/Contents/Resources/Dotto.icns"
 plutil -lint "$app/Contents/Info.plist" Packaging/entitlements.plist >&2

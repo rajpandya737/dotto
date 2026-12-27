@@ -24,7 +24,7 @@ check_destination
 mkdir -p "${app:h}"
 stage=$(mktemp -d "${app:h}/.dotto-install.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-xcrun swiftc Packaging/Install.swift Sources/Dotto/ModelHashes.swift -o "$stage/install"
+xcrun swiftc Packaging/Install.swift Sources/Dotto/ModelHashes.swift Sources/Dotto/ModelStore.swift -o "$stage/install"
 "$stage/install" model "$models"
 
 print 'Building Dotto…'

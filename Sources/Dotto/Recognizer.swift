@@ -3,18 +3,15 @@ import Foundation
 
 /// The same offline decoder and long-form policy as Presspeech Local.
 actor Recognizer {
-    enum Failure: Error { case wrongModel, unavailable }
+    enum Failure: Error { case unavailable }
 
     private var manager: AsrManager?
     private var inFlight = false
 
-    func prepare() async throws {
+    func prepare(allowDownload: Bool = false) async throws {
         ModelHub.offlineMode = true
         let directory = AsrModels.defaultCacheDirectory(for: .v3)
-        for (path, expected) in parakeetV3 {
-            let url = directory.appendingPathComponent(path)
-            guard try matchesModelHash(url, expected: expected) else { throw Failure.wrongModel }
-        }
+        try await ModelStore.prepare(at: directory, allowDownload: allowDownload)
         let models = try await AsrModels.load(from: directory, version: .v3)
         manager = AsrManager(config: ASRConfig(melChunkContext: true), models: models)
         // Pay the first Core ML prediction cost before advertising readiness.

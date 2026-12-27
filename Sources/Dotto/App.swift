@@ -19,8 +19,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let bubble = RecordingBubble()
     private var session = Session()
     private var destination: Destination?
-    private var modelReady = false
-    private var modelFailed = false
+    private enum ModelState { case loading, downloading, ready, failed }
+    private var modelState = ModelState.loading
     private var sleeping = false
     private var watchdog: Task<Void, Never>?
     private var permissionCheck: Timer?
@@ -60,13 +60,38 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(resume(_:)), name: name, object: nil)
         }
+        loadModel()
+    }
+
+    private func loadModel() {
+        modelState = .loading
         updateReadiness()
         Task {
             do {
-                try await recognizer.prepare()
-                modelReady = true
+                do {
+                    try await recognizer.prepare()
+                } catch ModelStore.Failure.needsDownload {
+                    let alert = NSAlert()
+                    alert.messageText = "Download the speech model?"
+                    alert.informativeText = "Dotto needs Parakeet TDT v3, a 461 MiB download from Hugging Face. After setup, dictation works offline."
+                    alert.addButton(withTitle: "Download")
+                    alert.addButton(withTitle: "Quit")
+                    NSApp.activate()
+                    guard alert.runModal() == .alertFirstButtonReturn else {
+                        NSApp.terminate(nil)
+                        return
+                    }
+                    modelState = .downloading
+                    updateReadiness()
+                    try await recognizer.prepare(allowDownload: true)
+                }
+                modelState = .ready
             } catch {
-                modelFailed = true
+                modelState = .failed
+                let alert = NSAlert()
+                alert.messageText = "Couldn’t set up dictation"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
             }
             updateReadiness()
         }
@@ -110,9 +135,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionCheck?.invalidate()
         permissionCheck = nil
         grant.isHidden = true
-        if modelFailed {
+        if modelState == .failed {
             disable()
-            display("Couldn’t load Parakeet v3. Check the local model and reopen Dotto.", "exclamationmark.circle")
+            display("Couldn’t load Parakeet v3", "exclamationmark.circle")
+            grant.title = "Retry Model Setup"
+            grant.isHidden = false
+        } else if modelState == .downloading {
+            display("Downloading Parakeet v3…", "arrow.down.circle")
+        } else if modelState == .loading {
+            display("Loading Parakeet…", "ellipsis.circle")
         } else if let missing = Access.missing(for: shortcut.key) {
             disable()
             display("Dotto needs " + missing.rawValue, "exclamationmark.circle")
@@ -121,8 +152,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             permissionCheck = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.updateReadiness() }
             }
-        } else if !modelReady {
-            display("Loading Parakeet…", "ellipsis.circle")
         } else if shortcut.start() {
             if session.phase == .idle { display() }
         } else if shortcut.key.isFunctionKey {
@@ -132,7 +161,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func allow() { Access.missing(for: shortcut.key)?.request() }
+    @objc private func allow() {
+        if modelState == .failed { loadModel() }
+        else { Access.missing(for: shortcut.key)?.request() }
+    }
 
     @objc private func suspend(_ notification: Notification) {
         sleeping = true
