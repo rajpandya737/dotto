@@ -31,8 +31,9 @@ The [installer](install.sh) verifies the cached model or downloads about 461 MiB
 ## First use
 
 1. Click Dotto in the menu bar. Enable **Microphone** to record and **Accessibility** to paste. Modifier keys also need **Input Monitoring**.
-2. Use **Change Shortcut** to pick either side of Option, Control, Shift or Command. You can also choose Fn / Globe or F1 through F20.
-3. Make sure no other app uses the same keyboard shortcut.
+2. Under **Input Device**, keep **System Default** to follow macOS or pick a mic just for Dotto. If that mic disconnects, reconnect it or choose another.
+3. Use **Change Shortcut** to pick either side of Option, Control, Shift or Command. You can also choose Fn / Globe or F1 through F20.
+4. Make sure no other app uses the same keyboard shortcut.
 
 Each transcript replaces the contents of your clipboard. If you switch windows before the paste, press <kbd>⌘</kbd> + <kbd>V</kbd> to paste it yourself.
 

@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-enum MicError: Error { case format, conversion, interrupted, tooShort }
+enum MicError: Error { case unavailable, format, conversion, interrupted, tooShort }
 
 /// Engine creation, route changes and teardown run on one serial queue.
 /// Each tap owns its converter and sink. A retired tap can never write into
@@ -20,7 +20,7 @@ final class Microphone: @unchecked Sendable {
         init(id: UInt64) { self.id = id }
     }
 
-    func start(_ id: UInt64, ready: @escaping @MainActor @Sendable (Samples) -> Void,
+    func start(_ id: UInt64, device: InputDevice?, ready: @escaping @MainActor @Sendable (Samples) -> Void,
                failed: @escaping Callback) {
         queue.async { [self] in
             close()
@@ -28,7 +28,9 @@ final class Microphone: @unchecked Sendable {
             stream = current
             let engine = current.engine
             do {
+                let deviceID = try device?.resolve()
                 let input = engine.inputNode
+                if let deviceID { try InputDevice.route(deviceID, to: input) }
                 let format = input.inputFormat(forBus: 0)
                 let sink = try Samples(input: format)
                 current.input = input

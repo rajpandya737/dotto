@@ -25,6 +25,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var watchdog: Task<Void, Never>?
     private var permissionCheck: Timer?
     private let shortcutMenu = ShortcutMenu()
+    private let inputMenu = InputDeviceMenu()
     private let reminder = NSMenuItem(title: "Use a different shortcut from Presspeech", action: nil, keyEquivalent: "")
 
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -40,6 +41,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(grant)
         shortcutMenu.choose = { [weak self] key in self?.changeShortcut(to: key) }
         menu.addItem(shortcutMenu.item)
+        inputMenu.choose = { [weak self] device in
+            guard let self, session.phase == .idle, !shortcut.held else { return }
+            inputMenu.select(device)
+            updateReadiness()
+        }
+        menu.addItem(inputMenu.item)
         reminder.isHidden = true
         menu.addItem(reminder)
         menu.addItem(.separator())
@@ -78,7 +85,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        shortcutMenu.update(selected: shortcut.key, available: session.phase == .idle && !shortcut.held)
+        let available = session.phase == .idle && !shortcut.held
+        shortcutMenu.update(selected: shortcut.key, available: available)
+        inputMenu.refresh(available: available)
         reminder.isHidden = !NSWorkspace.shared.runningApplications.contains {
             $0.bundleIdentifier == "com.local.presspeech" || $0.bundleIdentifier == "com.rajpandya.presspeech"
         }
@@ -160,14 +169,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard Access.missing(for: shortcut.key) == nil else { updateReadiness(); return }
             guard let id = session.press() else { return }
             display("Opening microphone…", "circle.dotted")
-            microphone.start(id, ready: { [weak self] samples in
+            microphone.start(id, device: inputMenu.selected, ready: { [weak self] samples in
                 guard let self, session.id == id, session.phase == .holding else { return }
                 bubble.listen(to: samples)
                 display("Listening", "record.circle.fill", recording: true)
             }, failed: { [weak self] in
                 guard let self, session.id == id, session.phase == .holding || session.phase == .draining else { return }
                 cancel()
-                display("Microphone unavailable. Hold \(shortcut.key.title) to retry.", "exclamationmark.circle")
+                display("Microphone unavailable. Reconnect it or change Input Device.", "exclamationmark.circle")
             })
             // The microphone starts on its own queue while we identify the destination.
             destination = Destination.current()
