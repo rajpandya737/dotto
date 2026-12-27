@@ -33,7 +33,14 @@ final class Microphone: @unchecked Sendable {
                 let sink = try Samples(input: format)
                 current.input = input
                 current.sink = sink
-                input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                // The tap supplies the original buffers for recognition. The sink
+                // also sees each hardware render cycle, before the tap batches them.
+                if let meter = sink.meter {
+                    let node = meter.makeNode()
+                    engine.attach(node)
+                    engine.connect(input, to: node, format: format)
+                }
+                input.installTap(onBus: 0, bufferSize: 1024, format: sink.meter == nil ? format : nil) { buffer, _ in
                     sink.consume(buffer)
                 }
                 try engine.start()
@@ -105,6 +112,7 @@ final class Microphone: @unchecked Sendable {
 final class Samples: @unchecked Sendable {
     private let lock = NSLock()
     private let converter: AVAudioConverter
+    let meter: LiveMeter?
     private let target: AVAudioFormat
     private var samples: [Float] = []
     private var lastBuffer: TimeInterval = 0
@@ -118,6 +126,8 @@ final class Samples: @unchecked Sendable {
               let converter = AVAudioConverter(from: input, to: target) else {
             throw MicError.format
         }
+        meter = input.commonFormat == .pcmFormatFloat32 && !input.isInterleaved
+            ? LiveMeter(sampleRate: input.sampleRate) : nil
         self.target = target
         self.converter = converter
         samples.reserveCapacity(16_000 * 8)
