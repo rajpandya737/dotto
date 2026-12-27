@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="348" height="26" viewBox="0 0 348 26" role="img" aria-label="macOS 14 or later, Apple silicon, Swift 6">
+  <g fill="#22232a">
+    <rect width="108" height="26" rx="7"/>
+    <rect x="116" width="132" height="26" rx="7"/>
+    <rect x="256" width="92" height="26" rx="7"/>
+  </g>
+  <g fill="none" stroke="#ff806c" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="11" y="7" width="14" height="10" rx="1.8"/>
+    <path d="M18 17v2m-3 0h6"/>
+    <rect x="129" y="8" width="10" height="10" rx="1.8"/>
+    <path d="M132 6v2m4-2v2m-4 10v2m4-2v2m-9-9h2m-2 4h2m10-4h2m-2 4h2"/>
+    <path d="m271 9-4 4 4 4m6-8 4 4-4 4m-2-10-2 12"/>
+  </g>
+  <g fill="#faf8f7" font-family="DejaVu Sans,Arial,sans-serif" font-size="12">
+    <text x="32" y="17.25">macOS 14+</text>
+    <text x="148" y="17.25">Apple silicon</text>
+    <text x="289" y="17.25">Swift 6</text>
+  </g>
+</svg>
