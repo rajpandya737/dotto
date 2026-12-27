@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rajpandya737/dotto/releases/latest"><strong>Download Dotto for Mac</strong></a>
+  <a href="#install"><strong>Install from source</strong></a> · <a href="https://github.com/rajpandya737/dotto/releases/tag/v1.0.0">Release notes</a>
 </p>
 
 https://github.com/user-attachments/assets/6260e801-b80e-4a3a-adb2-d0a5d33166f6
@@ -23,23 +23,14 @@ Inspired by [Presspeech](https://github.com/rcourtman/presspeech), Dotto uses th
 
 ## Install
 
-On an Apple silicon Mac running macOS 14 or later, open the [latest DMG](https://github.com/rajpandya737/dotto/releases/latest) and drag Dotto into Applications. Open Dotto and choose **Download** if prompted. Dotto reuses a verified Parakeet TDT v3 model or downloads about 461 MiB from Hugging Face.
-
-The app is ad hoc signed and hasn't been notarized by Apple. macOS may block it on first launch. Review [Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445) or build from source.
-
-<details>
-<summary>Build from source with Swift 6</summary>
-
-If you need the Apple command line tools, run `xcode-select --install` first.
+Dotto 1.0.0 is a source-only release for Apple silicon Macs running macOS 14 or later. You'll need Swift 6. If you need the Apple command line tools, run `xcode-select --install` first.
 
 ```sh
-git clone https://github.com/rajpandya737/dotto.git && ./dotto/install.sh
-open ~/Applications/Dotto.app
+git clone --branch v1.0.0 https://github.com/rajpandya737/dotto.git &&
+  ./dotto/install.sh && open ~/Applications/Dotto.app
 ```
 
-The [installer](install.sh) sets up the model and puts Dotto in `~/Applications`.
-
-</details>
+The [installer](install.sh) builds Dotto in `~/Applications`. It verifies the cached Parakeet TDT v3 model or downloads about 461 MiB from Hugging Face. Once installed, Dotto works offline.
 
 ## First use
 
@@ -53,8 +44,8 @@ Each transcript replaces the contents of your clipboard. If you switch windows b
 <details>
 <summary>Updates and permissions</summary>
 
-Quit Dotto and replace your copy with the one from the latest DMG. If you built from source, run `git pull && ./install.sh` inside the `dotto` folder instead.
+The install command pins your checkout to `v1.0.0`. To update, quit Dotto and run `git fetch --tags origin` inside the `dotto` folder. Check out the tag from the [latest release](https://github.com/rajpandya737/dotto/releases/latest) and run `./install.sh` again.
 
-macOS may ask for permissions again after an update. If an enabled permission doesn't work, quit Dotto, remove its entry in the affected **Privacy & Security** pane, add the new Dotto.app and reopen it.
+macOS may ask for permissions again after an update. If an enabled permission doesn't work, quit Dotto, remove its entry in the affected **Privacy & Security** pane, add `~/Applications/Dotto.app` and reopen it.
 
 </details>
