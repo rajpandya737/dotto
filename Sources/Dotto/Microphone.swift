@@ -1,13 +1,50 @@
 import AVFoundation
 import Foundation
+import OSLog
 
 enum MicError: Error { case unavailable, format, conversion, interrupted, tooShort }
+
+/// Runs on the input queue. Invalidate the samples before notifying the app
+/// so a racing key-up cannot deliver a partial recording.
+final class CaptureMonitor {
+    enum Failure: String { case engineStopped, deviceChanged, formatChanged, stalled }
+
+    let samples: Samples
+    private let uid: String?
+    private let format: AVAudioFormat
+    private var failed: ((Failure) -> Void)?
+
+    init(uid: String?, format: AVAudioFormat, failed: @escaping (Failure) -> Void) throws {
+        self.uid = uid
+        self.format = format
+        self.samples = try Samples(input: format)
+        self.failed = failed
+    }
+
+    func checkRoute(uid active: String?, format current: AVAudioFormat) {
+        guard let uid, uid == active else { return interrupt(.deviceChanged) }
+        guard format == current else { return interrupt(.formatChanged) }
+    }
+
+    func checkProgress(running: Bool, since time: TimeInterval) {
+        guard running else { return interrupt(.engineStopped) }
+        guard samples.hasAudio(since: time) else { return interrupt(.stalled) }
+    }
+
+    func interrupt(_ reason: Failure) {
+        guard let failed else { return }
+        self.failed = nil
+        samples.discard()
+        failed(reason)
+    }
+}
 
 /// Engine creation, route changes and teardown run on one serial queue.
 /// Each tap owns its converter and sink. A retired tap can never write into
 /// the next utterance, even if its last render callback is still in flight.
 final class Microphone: @unchecked Sendable {
     typealias Callback = @MainActor @Sendable () -> Void
+    private let log = Logger(subsystem: "com.rajpandya.dotto", category: "Microphone")
     private let queue = DispatchQueue(label: "Dotto.input", qos: .userInitiated)
     private var stream: Stream?
 
@@ -15,7 +52,7 @@ final class Microphone: @unchecked Sendable {
         let id: UInt64
         let engine = AVAudioEngine()
         var input: AVAudioInputNode?
-        var sink: Samples?
+        var monitor: CaptureMonitor?
         var observer: NSObjectProtocol?
         init(id: UInt64) { self.id = id }
     }
@@ -32,9 +69,17 @@ final class Microphone: @unchecked Sendable {
                 let input = engine.inputNode
                 if let deviceID { try InputDevice.route(deviceID, to: input) }
                 let format = input.inputFormat(forBus: 0)
-                let sink = try Samples(input: format)
+                let uid = InputDevice.currentUID(of: input)
+                if let device, uid != device.uid { throw MicError.unavailable }
+                let monitor = try CaptureMonitor(uid: uid, format: format) { [weak self] reason in
+                    guard let self, self.stream?.id == id else { return }
+                    self.log.error("Recording interrupted (\(reason.rawValue, privacy: .public))")
+                    self.close()
+                    DispatchQueue.main.async { failed() }
+                }
+                let sink = monitor.samples
                 current.input = input
-                current.sink = sink
+                current.monitor = monitor
                 // The tap supplies the original buffers for recognition. The sink
                 // also sees each hardware render cycle, before the tap batches them.
                 if let meter = sink.meter {
@@ -45,18 +90,43 @@ final class Microphone: @unchecked Sendable {
                 input.installTap(onBus: 0, bufferSize: 1024, format: sink.meter == nil ? format : nil) { buffer, _ in
                     sink.consume(buffer)
                 }
-                try engine.start()
                 current.observer = NotificationCenter.default.addObserver(
                     forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
                 ) { [weak self] _ in
-                    self?.cancel(id)
-                    DispatchQueue.main.async { failed() }
+                    // Routing the input can post a notice on either side of engine.start().
+                    // Inspect the engine only after start returns, off the notification thread.
+                    self?.queue.async { [weak self] in
+                        self?.checkInput(id)
+                    }
                 }
+                try engine.start()
+                watchProgress(id)
                 DispatchQueue.main.async { ready(sink) }
             } catch {
+                log.error("Microphone startup failed (code \((error as NSError).code, privacy: .public))")
                 close()
                 DispatchQueue.main.async { failed() }
             }
+        }
+    }
+
+    private func checkInput(_ id: UInt64) {
+        guard let stream, stream.id == id, let input = stream.input,
+              let monitor = stream.monitor else { return }
+        guard stream.engine.isRunning else { return monitor.interrupt(.engineStopped) }
+        monitor.checkRoute(uid: InputDevice.currentUID(of: input), format: input.inputFormat(forBus: 0))
+        if self.stream?.id == id { log.notice("Audio configuration changed. Microphone route unchanged.") }
+    }
+
+    // A stopped engine or stalled tap doesn't always post a configuration notice.
+    // Only check the engine flag and buffer timestamp here. No device enumeration.
+    private func watchProgress(_ id: UInt64) {
+        let start = ProcessInfo.processInfo.systemUptime
+        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            guard let self, let stream = self.stream, stream.id == id,
+                  let monitor = stream.monitor else { return }
+            monitor.checkProgress(running: stream.engine.isRunning, since: start)
+            if self.stream?.id == id { self.watchProgress(id) }
         }
     }
 
@@ -71,11 +141,16 @@ final class Microphone: @unchecked Sendable {
 
     private func drain(_ id: UInt64, released: TimeInterval,
                        reply: CheckedContinuation<[Float], Error>) {
-        guard let stream, stream.id == id, let sink = stream.sink else {
+        guard let stream, stream.id == id, let monitor = stream.monitor else {
             reply.resume(throwing: MicError.interrupted)
             return
         }
-        if let result = sink.takeIfFinished(released: released) {
+        guard stream.engine.isRunning else {
+            monitor.interrupt(.engineStopped)
+            reply.resume(throwing: MicError.interrupted)
+            return
+        }
+        if let result = monitor.samples.takeIfFinished(released: released) {
             // Decoding can proceed while Core Audio releases the device.
             reply.resume(with: result)
             close()
@@ -96,8 +171,8 @@ final class Microphone: @unchecked Sendable {
         guard let old = stream else { return }
         stream = nil
         if let observer = old.observer { NotificationCenter.default.removeObserver(observer) }
-        if let sink = old.sink {
-            sink.discard()
+        if let monitor = old.monitor {
+            monitor.samples.discard()
             old.input?.removeTap(onBus: 0)
         }
         old.engine.stop()
@@ -171,6 +246,10 @@ final class Samples: @unchecked Sendable {
         }
     }
 
+    func hasAudio(since time: TimeInterval) -> Bool {
+        lock.withLock { !closed && !failed && lastBuffer > time }
+    }
+
     private static func rms<C: Collection>(_ values: C) -> Float where C.Element == Float {
         guard !values.isEmpty else { return 0 }
         return sqrt(values.reduce(Float.zero) { $0 + $1 * $1 } / Float(values.count))
@@ -186,6 +265,7 @@ final class Samples: @unchecked Sendable {
             closed = true
             defer { samples = [] }
             guard samples.count >= 4_000 else { return .failure(MicError.tooShort) }
+            guard lastBuffer >= released else { return .failure(MicError.interrupted) }
             return .success(samples)
         }
     }

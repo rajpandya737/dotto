@@ -59,12 +59,25 @@ struct InputDevice: Equatable, Sendable {
     static func route(_ id: AudioDeviceID, to input: AVAudioInputNode) throws {
         guard id != kAudioObjectUnknown, let unit = input.audioUnit else { throw MicError.unavailable }
         var selected = id
-        var size = UInt32(MemoryLayout.size(ofValue: id))
-        let device = kAudioOutputUnitProperty_CurrentDevice
-        let scope = kAudioUnitScope_Global
+        let size = UInt32(MemoryLayout.size(ofValue: id))
+        guard AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                                   0, &selected, size) == noErr,
+              currentID(of: input) == id else { throw MicError.unavailable }
+    }
+
+    /// Core Audio can reuse a numeric device ID after a disconnect.
+    static func currentUID(of input: AVAudioInputNode) -> String? {
+        guard let id = currentID(of: input),
+              let uid = string(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    private static func currentID(of input: AVAudioInputNode) -> AudioDeviceID? {
+        guard let unit = input.audioUnit else { return nil }
         var actual = AudioDeviceID(kAudioObjectUnknown)
-        guard AudioUnitSetProperty(unit, device, scope, 0, &selected, size) == noErr,
-              AudioUnitGetProperty(unit, device, scope, 0, &actual, &size) == noErr,
-              actual == id else { throw MicError.unavailable }
+        var size = UInt32(MemoryLayout.size(ofValue: actual))
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+                                   0, &actual, &size) == noErr, actual != kAudioObjectUnknown else { return nil }
+        return actual
     }
 }
