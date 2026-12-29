@@ -65,7 +65,14 @@ struct InputDevice: Equatable, Sendable {
               currentID(of: input) == id else { throw MicError.unavailable }
     }
 
-    static func currentID(of input: AVAudioInputNode) -> AudioDeviceID? {
+    /// Core Audio can reuse a numeric device ID after a disconnect.
+    static func currentUID(of input: AVAudioInputNode) -> String? {
+        guard let id = currentID(of: input),
+              let uid = string(id, kAudioDevicePropertyDeviceUID), !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    private static func currentID(of input: AVAudioInputNode) -> AudioDeviceID? {
         guard let unit = input.audioUnit else { return nil }
         var actual = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout.size(ofValue: actual))
