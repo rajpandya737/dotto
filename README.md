@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="#install"><strong>Install from source</strong></a> · <a href="https://github.com/rajpandya737/dotto/releases/tag/v1.0.0">Release notes</a>
+  <a href="#install"><strong>Install from source</strong></a>
 </p>
 
 https://github.com/user-attachments/assets/6260e801-b80e-4a3a-adb2-d0a5d33166f6
@@ -23,11 +23,12 @@ Inspired by [Presspeech](https://github.com/rcourtman/presspeech), Dotto uses th
 
 ## Install
 
-Dotto 1.0.0 is a source-only release for Apple silicon Macs running macOS 14 or later. You'll need Swift 6. If you need the Apple command line tools, run `xcode-select --install` first.
+**Dotto is still in development.** There's no stable release yet. The command below builds the latest code on `main`.
+
+You'll need an Apple silicon Mac running macOS 14 or later and Swift 6. To install the Apple command line tools, run `xcode-select --install`.
 
 ```sh
 git clone https://github.com/rajpandya737/dotto.git &&
-  git -C dotto checkout -q --detach v1.0.0 &&
   ./dotto/install.sh && open ~/Applications/Dotto.app
 ```
 
@@ -45,7 +46,12 @@ Each transcript replaces the contents of your clipboard. If you switch windows b
 <details>
 <summary>Updates and permissions</summary>
 
-The install command pins your checkout to `v1.0.0`. To update, quit Dotto and run `git fetch --tags origin` inside the `dotto` folder. Check out the tag from the [latest release](https://github.com/rajpandya737/dotto/releases/latest) and run `./install.sh` again.
+To update, quit Dotto and run these commands inside the `dotto` folder. They also work if you installed from the old `v1.0.0` tag.
+
+```sh
+git switch main && git pull --ff-only &&
+  ./install.sh && open ~/Applications/Dotto.app
+```
 
 macOS may ask for permissions again after an update. If an enabled permission doesn't work, quit Dotto, remove its entry in the affected **Privacy & Security** pane, add `~/Applications/Dotto.app` and reopen it.
 
