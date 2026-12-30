@@ -16,6 +16,12 @@ For other devices, during preparation, or if the engine fails to start, AVCaptur
 
 The panel draws recent meter values at 30 Hz while active. Reduce Motion slows the meter and uses a static processing state. Hiding the panel invalidates its timer. The listening app neither opens a microphone nor runs an animation while idle.
 
+### Switching apps and windows
+
+Dotto captures the focused field when you press the shortcut. A click or app switch during recording leaves the text for manual copy. After release, switching windows keeps the original destination. In TextEdit, Notes, Mail and Xcode, Dotto can edit a background field directly if it still belongs to the same window and its selection, character count and document identifier all match. It never brings the window forward.
+
+If the document identifier is missing or the editor needs Command-V, Dotto waits up to 60 seconds for the original field and selection to regain focus. It listens for activation and window or field changes in the original app. If the app doesn't support those notifications, Dotto checks for focus twice a second during the wait. Moving the cursor in that field prevents the paste. Copying the dictation, starting a new hold or putting the Mac to sleep cancels the wait. Once Dotto sends a paste or makes an unconfirmed edit, it never repeats it automatically.
+
 ## Model and software pins
 
 - Swift 6 language mode with SwiftPM 6.2 or later. [FluidAudio 0.18.5](https://github.com/FluidInference/FluidAudio/tree/84f3724aa6fd7b53cb90360270acdf0276665fb4) has no enabled optional traits. SwiftPM may still fetch its manifest's binary artifact during resolution.

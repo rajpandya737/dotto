@@ -37,6 +37,8 @@ The installer builds Dotto on your Mac using Apple’s Command Line Tools (Swift
 <details>
 <summary>Nothing appeared when you let go?</summary>
 
+Switched apps or windows? Return to the original text field within a minute. Some apps need that field active before Dotto can paste.
+
 Click Dotto in the menu bar. If you see **Copy Dictation**, choose it within a minute, before recording again. Press **Command-V** to paste.
 
 Use **Input Device** in the same menu to check your microphone. If Dotto still asks for permission, choose **Permission Help**.

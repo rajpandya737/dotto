@@ -113,6 +113,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             keyboard.stop()
             dictation.cancel()
+            dictation.requireManualCopy()
         }
         let verified = Access.status(mic: mic, trusted: trusted, canPost: canPost, listening: keyboard.active)
         if access != verified {
@@ -265,13 +266,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func copyText() {
-        guard let text = dictation.pending else { return }
-        NSPasteboard.general.clearContents()
-        if NSPasteboard.general.setString(text, forType: .string) {
-            dictation.clearPending()
-            notice = nil
-            updateIcon()
-        }
+        dictation.copyPending()
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
