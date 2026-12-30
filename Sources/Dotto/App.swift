@@ -135,6 +135,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionCheck?.invalidate()
         permissionCheck = nil
         grant.isHidden = true
+        grant.representedObject = nil
         if modelState == .failed {
             disable()
             display("Couldn’t load Parakeet v3", "exclamationmark.circle")
@@ -146,8 +147,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             display("Loading Parakeet…", "ellipsis.circle")
         } else if let missing = Access.missing(for: shortcut.key) {
             disable()
-            display("Dotto needs " + missing.rawValue, "exclamationmark.circle")
-            grant.title = "Enable " + missing.rawValue + "…"
+            let title = missing.paneTitle()
+            display(missing == .accessibility ? "Allow Dotto to paste text" : "Dotto needs " + title,
+                    "exclamationmark.circle")
+            grant.title = (missing == .accessibility ? "Open " : "Enable ") + title + "…"
+            grant.representedObject = missing
             grant.isHidden = false
             permissionCheck = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.updateReadiness() }
@@ -162,8 +166,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func allow() {
-        if modelState == .failed { loadModel() }
-        else { Access.missing(for: shortcut.key)?.request() }
+        if modelState == .failed { loadModel(); return }
+        // A permission may have changed while the menu was open.
+        guard let displayed = grant.representedObject as? Access,
+              Access.missing(for: shortcut.key) == displayed else { updateReadiness(); return }
+        displayed.request()
     }
 
     @objc private func suspend(_ notification: Notification) {
