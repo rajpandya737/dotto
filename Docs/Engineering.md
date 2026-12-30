@@ -41,7 +41,7 @@ Apple M3, 8 GB, macOS 27.0 build 26A428, Swift 6.3.3. These are observations on 
 | MacBook Pro built-in | 100 ms, 615 ms, 81 ms |
 | AirPods Pro | 460 ms, 105 ms, 54 ms |
 
-All six captures delivered 16 kHz mono frames. The probe selected each UID directly and verified the default UID did not change. In two interactive runs the app received audio after 440 and 198 ms. It reported successful Accessibility insertion into the original field in each case. Recognition took 452 and 216 ms. These durations exclude input startup, the release tail and insertion.
+All six captures delivered 16 kHz mono frames. The probe selected each UID directly and verified the default UID did not change. In two interactive runs the app received audio after 440 and 198 ms. The first implementation logged an Accessibility acknowledgement for each. Those events do not establish whether the field changed. Recognition took 452 and 216 ms. These durations exclude input startup, the release tail and insertion.
 
 ### Memory and latency
 
@@ -65,6 +65,14 @@ The startup target of 150 ms was missed on some holds. The test did not time phy
 
 A live check initially failed even though System Settings displayed an enabled Dotto switch. After a user-approved reset of only Dotto's stale Accessibility approval and a fresh grant, the signed app reported microphone access, AX trust, event posting and an enabled modifier tap. An update changed the executable's code hash while preserving its bundle identifier and certificate requirement. All four checks passed again without a second privacy prompt. The updated listener's active Quartz mask contained only flagsChanged. A separate test registered F20, switched to F19 and unregistered it. Physical function-key delivery remains unverified.
 
-### Final regression run
+### Initial regression run
 
 All 15 Swift tests passed. A dedicated controller test ran 100 consecutive simulated holds using actual Parakeet recognition and an in-memory destination. It issued two releases for each hold and saw exactly 100 insertions. Two extra holds simulated an app switch and a click. Both offered manual copy with no insertion. The separate 100-pass model benchmark measured 41.7 ms median and 51.1 ms p95. Installer tests also passed for an ad hoc migration, clean install, same-signer update, mismatched signer and unrelated destination.
+
+### Codex insertion regression
+
+The Codex composer accepted AXSelectedText writes without displaying the dictation. The previous implementation reported success on an API acknowledgement and discarded the text. The app now uses one process-targeted Command-V for Codex and other custom editors. It uses a private event source and stages text on the local Mac. Direct replacement is limited to specific Apple apps. Dotto checks the original field and compares the reported selection to the expected UTF-16 caret position. It never retries automatically. A missing or unchanged selection leaves Copy Dictation available for 60 seconds.
+
+The controller test uses an in-memory destination. It can verify that an unconfirmed edit offers recovery without a second insertion. It cannot verify how Codex processes an actual key event. Test this in a blank composer and check the visible draft without sending it.
+
+The updated suite passed all 17 tests. The controller recorded 100 simulated insertions, two focus fallbacks and one unconfirmed edit. The unconfirmed edit retained its text for manual recovery and produced no duplicate insertion. Microphone, Accessibility, event posting and the shortcut tap passed the installed app's checks after the update.

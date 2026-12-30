@@ -1,9 +1,11 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
-enum DeliveryResult: Equatable { case inserted, sent, manual }
+// Neither a successful AX setter nor posting a key event is a delivery receipt.
+enum DeliveryResult: Equatable { case changed, unconfirmed, manual }
 
-// These AX references are created and read only by the delivery actor.
+// AX references are created and read only by the delivery actor.
 struct Destination: @unchecked Sendable {
     let pid: pid_t
     let window: AXUIElement
@@ -11,11 +13,29 @@ struct Destination: @unchecked Sendable {
     let selection: CFRange?
     let role: String
     let terminal: Bool
+    var bundleID: String? = nil
+
+    func sameField(as other: Destination) -> Bool {
+        pid == other.pid && CFEqual(window, other.window) && CFEqual(field, other.field) && role == other.role
+    }
 
     func matches(_ other: Destination) -> Bool {
-        pid == other.pid && CFEqual(window, other.window) && CFEqual(field, other.field)
-            && selection?.location == other.selection?.location && selection?.length == other.selection?.length
-            && role == other.role
+        sameField(as: other) && selection?.location == other.selection?.location
+            && selection?.length == other.selection?.length
+    }
+
+    // Custom editors, including the Codex composer, can accept AXSelectedText
+    // writes without editing the document. Let those apps handle Paste themselves.
+    var useDirectEdit: Bool {
+        guard !terminal, selection != nil, let bundleID else { return false }
+        return ["com.apple.TextEdit", "com.apple.Notes", "com.apple.mail",
+                "com.apple.dt.Xcode"].contains(bundleID)
+    }
+
+    func observedEdit(_ next: Destination, utf16Count: Int) -> Bool {
+        guard sameField(as: next), let before = selection, let after = next.selection,
+              before.location >= 0, after.location > before.location, after.length == 0 else { return false }
+        return after.location - before.location == utf16Count
     }
 }
 
@@ -60,7 +80,19 @@ actor Delivery: TextDelivery {
         guard [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role)
                 || selection != nil || (terminal && role == kAXGroupRole) else { return nil }
         guard app.isActive else { return nil }
-        return Destination(pid: pid, window: window, field: field, selection: selection, role: role, terminal: terminal)
+        return Destination(pid: pid, window: window, field: field, selection: selection, role: role,
+                           terminal: terminal, bundleID: app.bundleIdentifier)
+    }
+
+    // Observe only caret metadata. Never read the document or retry an ambiguous edit.
+    private func checkEdit(at target: Destination, count: Int) async -> DeliveryResult {
+        guard target.selection != nil else { return .unconfirmed }
+        for delay in [25, 75, 125] {
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard let next = destination(pid: target.pid), target.sameField(as: next) else { break }
+            if target.observedEdit(next, utf16Count: count) { return .changed }
+        }
+        return .unconfirmed
     }
 
     func insert(_ text: String, at target: Destination?) async -> DeliveryResult {
@@ -68,47 +100,45 @@ actor Delivery: TextDelivery {
               target.matches(current) else { return .manual }
         var writable = DarwinBoolean(false)
         let key = kAXSelectedTextAttribute as CFString
-        if !target.terminal, AXUIElementIsAttributeSettable(target.field, key, &writable) == .success,
+        if target.useDirectEdit, AXUIElementIsAttributeSettable(target.field, key, &writable) == .success,
            writable.boolValue {
             guard !Task.isCancelled else { return .manual }
-            // This addresses the original field directly. A timeout may mean the edit
-            // already happened. Never follow an ambiguous result with another edit.
             switch AXUIElementSetAttributeValue(target.field, key, text as CFString) {
-            case .success: return .inserted
+            case .success: return await checkEdit(at: target, count: text.utf16.count)
             case .attributeUnsupported, .notImplemented: break
             default: return .manual
             }
         }
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
               !text.contains(where: { $0.isNewline && target.terminal }),
-              let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { return .manual }
+              let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+        else { return .manual }
         down.flags = .maskCommand
         up.flags = .maskCommand
         let snapshot = await Clipboard.snapshot()
         guard let now = destination(pid: target.pid), target.matches(now), !Task.isCancelled,
               let change = await Clipboard.place(text, expected: snapshot.change, pid: target.pid)
         else { return .manual }
-        // No global Cmd-V. Check again after pasteboard ownership changes.
-        guard let last = destination(pid: target.pid), target.matches(last), !Task.isCancelled,
-              await Clipboard.unchanged(change) else {
-            await Clipboard.restore(snapshot, ifUnchanged: change)
-            return .manual
-        }
-        guard !Task.isCancelled else {
+        // Check again after taking pasteboard ownership. Never broadcast Command-V.
+        guard let last = destination(pid: target.pid), target.matches(last),
+              await Clipboard.unchanged(change), !Task.isCancelled,
+              CGEventSource.flagsState(.combinedSessionState)
+                .intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift]).isEmpty
+        else {
             await Clipboard.restore(snapshot, ifUnchanged: change)
             return .manual
         }
         down.postToPid(target.pid)
         up.postToPid(target.pid)
         if snapshot.items != nil {
-            // Let the target read the text first. Never overwrite a later user copy.
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(450))
+                try? await Task.sleep(for: .milliseconds(650))
                 Clipboard.restore(snapshot, ifUnchanged: change)
             }
         }
-        return .sent
+        return await checkEdit(at: target, count: text.utf16.count)
     }
 }
 
@@ -143,7 +173,7 @@ enum Clipboard {
         let board = NSPasteboard.general
         guard !Task.isCancelled, board.changeCount == expected,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-        board.clearContents()
+        board.prepareForNewContents(with: .currentHostOnly)
         guard board.setString(text, forType: .string) else { return nil }
         return board.changeCount
     }

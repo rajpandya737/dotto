@@ -28,9 +28,9 @@ For F1 through F12, your keyboard may require holding Fn to send a function key.
 
 Audio stays in memory. Dotto does not write recordings, keep a transcript history or send speech to a server. The only network work in the app is fetching missing model files from the pinned Hugging Face repository. Diagnostics contain timing, permission status and completion events.
 
-Dotto checks the original process, window, focused field and available selection range. It refuses secure fields and unverified destinations. It first asks Accessibility to replace the selection in that field. For editors that do not support this operation and for terminals, it can send a single Command-V to the original process after rechecking focus. There is no system receipt for that paste. Check the result before using Copy Dictation.
+Dotto checks the original process, window, focused field and available selection range. It refuses secure fields and unverified destinations. In Codex, browsers, terminals and other custom editors, Dotto sends a single Command-V to the original process after rechecking focus. In TextEdit, Notes, Mail and Xcode, it can replace the selection directly. Dotto checks whether the caret advanced by the expected amount. If it cannot confirm the change, the menu offers Copy Dictation. Check the field before using it, since some editors paste correctly without reporting cursor movement.
 
-Direct insertion leaves the clipboard alone. For Command-V, Dotto restores small readable clipboards when no later copy has occurred. If macOS would ask for clipboard access, or the clipboard cannot be saved safely, the dictation remains on the clipboard. Clipboard managers may retain it. Dotto never requests permission to read your clipboard.
+Direct insertion leaves the clipboard alone. For Command-V, Dotto restores small readable clipboards when no later copy has occurred. If macOS would ask for clipboard access, or the clipboard cannot be saved safely, the dictation replaces the clipboard contents. In that case you can also use Command-V to paste it manually. Clipboard managers may retain it. Dotto never requests permission to read your clipboard.
 
 ## Engineering
 

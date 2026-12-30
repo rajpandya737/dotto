@@ -21,6 +21,9 @@ private final class Fixture: Recording {
 private actor Field: TextDelivery {
     var insertions = 0
     var skipped = 0
+    var unconfirmed = 0
+    private var acknowledgeOnly = false
+    func ignoreNextEdit() { acknowledgeOnly = true }
     func destination(pid: pid_t) -> Destination? {
         let item = AXUIElementCreateApplication(getpid())
         return Destination(pid: getpid(), window: item, field: item, selection: nil, role: kAXTextFieldRole, terminal: false)
@@ -30,8 +33,13 @@ private actor Field: TextDelivery {
             skipped += 1
             return .manual
         }
+        if acknowledgeOnly {
+            acknowledgeOnly = false
+            unconfirmed += 1
+            return .unconfirmed
+        }
         if !text.isEmpty { insertions += 1 }
-        return .inserted
+        return .changed
     }
 }
 
@@ -73,7 +81,8 @@ private actor Field: TextDelivery {
     let controller = Dictation(delivery: field, bubble: nil, clickCount: { clicks }, recorder: { Fixture(samples) })
     try await controller.speech.prepare()
     let runs = Int(environment["DOTTO_RUNS"] ?? "") ?? 100
-    for index in 0..<(runs + 2) {
+    for index in 0..<(runs + 3) {
+        if index == runs + 2 { await field.ignoreNextEdit() }
         controller.press(uid: nil)
         #expect(controller.phase == .recording)
         try await Task.sleep(for: .milliseconds(145))
@@ -91,8 +100,9 @@ private actor Field: TextDelivery {
     let skipped = await field.skipped
     #expect(inserted == runs)
     #expect(skipped == 2)
+    #expect(await field.unconfirmed == 1)
     #expect(controller.pending != nil)
     controller.clearPending()
     #expect(controller.pending == nil)
-    print("Lifecycle completions=\(inserted + skipped) inserted=\(inserted) focusFallback=\(skipped)")
+    print("Lifecycle completions=\(inserted + skipped + 1) inserted=\(inserted) focusFallback=\(skipped) unconfirmed=1")
 }

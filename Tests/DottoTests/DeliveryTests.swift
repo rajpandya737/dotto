@@ -36,3 +36,35 @@ import Testing
     Clipboard.restore(saved, ifUnchanged: change, board: board)
     #expect(board.string(forType: .string) == "newer")
 }
+
+@Test func codexAlwaysUsesPasteEvenWithAnEditableSelection() {
+    let item = AXUIElementCreateApplication(getpid())
+    var destination = Destination(pid: getpid(), window: item, field: item,
+        selection: CFRange(location: 7, length: 3), role: kAXTextAreaRole,
+        terminal: false, bundleID: "com.openai.codex")
+    #expect(!destination.useDirectEdit)
+    destination.bundleID = "com.microsoft.VSCode"
+    #expect(!destination.useDirectEdit)
+    destination.bundleID = "com.apple.Safari"
+    #expect(!destination.useDirectEdit)
+    destination.bundleID = nil
+    #expect(!destination.useDirectEdit)
+    destination.bundleID = "com.apple.TextEdit"
+    #expect(destination.useDirectEdit)
+}
+
+@Test func anAcknowledgementIsNotEvidenceOfAnEdit() {
+    let item = AXUIElementCreateApplication(getpid())
+    func target(_ location: Int, length: Int = 0, pid: pid_t = getpid()) -> Destination {
+        Destination(pid: pid, window: item, field: item,
+            selection: CFRange(location: location, length: length),
+            role: kAXTextAreaRole, terminal: false, bundleID: "com.openai.codex")
+    }
+    let before = target(10, length: 5)
+    let count = "a🌳b".utf16.count
+    #expect(!before.observedEdit(before, utf16Count: count))
+    #expect(!before.observedEdit(target(13), utf16Count: count))
+    #expect(!before.observedEdit(target(14, length: 1), utf16Count: count))
+    #expect(!before.observedEdit(target(14, pid: 0), utf16Count: count))
+    #expect(before.observedEdit(target(14), utf16Count: count))
+}

@@ -87,20 +87,22 @@ final class Dictation {
                 guard current === hold else { return }
                 log.info("Release to delivery \(Int((CACurrentMediaTime() - released) * 1000)) ms")
                 switch result {
-                case .inserted:
-                    log.notice("Inserted into original field")
+                case .changed:
+                    log.notice("Observed expected caret movement in original field")
                     end(hold)
-                case .manual, .sent:
+                case .manual, .unconfirmed:
                     // CGEvent posting has no receipt. Keep one short-lived manual
                     // recovery action and never retry the paste automatically.
-                    log.notice("Delivery needed fallback. Posted=\(result == .sent)")
+                    log.notice("Copy available. Edit unconfirmed=\(result == .unconfirmed)")
                     pending = text
                     expiry = Task { [weak self] in
                         do { try await Task.sleep(for: .seconds(60)) } catch { return }
                         self?.clearPending()
                         self?.notify(nil)
                     }
-                    end(hold, message: result == .manual ? "Check the text field. Copy is available." : nil)
+                    end(hold, message: result == .manual
+                        ? "Couldn’t paste here. Choose Copy Dictation."
+                        : "Check the field. If text is missing, choose Copy Dictation.")
                 }
             } catch let issue as CaptureFailure {
                 end(hold, message: issue.message)
