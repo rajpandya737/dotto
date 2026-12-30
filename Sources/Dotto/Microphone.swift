@@ -18,7 +18,7 @@ struct Microphone: Sendable, Equatable {
             }
     }
 
-    // Snapshot the system input once per hold. No HAL properties are ever written.
+    // Read the system device without changing the audio route.
     static func defaultUID(_ selector: AudioObjectPropertySelector = kAudioHardwarePropertyDefaultInputDevice) -> String? {
         var address = AudioObjectPropertyAddress(mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -112,11 +112,21 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
 
     func start(uid: String?, failure: @escaping @Sendable (CaptureFailure) -> Void) {
         let start = CACurrentMediaTime()
+        if let uid {
+            begin(uid, at: start, failure: failure)
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                begin(Microphone.defaultUID(), at: start, failure: failure)
+            }
+        }
+    }
+
+    private func begin(_ uid: String?, at start: Double, failure: @escaping @Sendable (CaptureFailure) -> Void) {
         Self.queue.async { [self] in
             guard !ended, !cancelled.withLock({ $0 }) else { return }
             onFailure = failure
             health = CaptureHealth(start: start)
-            guard let selected = uid ?? Microphone.defaultUID() else { return fail(.unavailable) }
+            guard let selected = uid else { return fail(.unavailable) }
             if let engine = EchoCancellation.shared.take(for: selected) {
                 do {
                     try engine.start(meter: meter)
@@ -172,7 +182,7 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
         timer.resume()
     }
 
-    private func checkHealth() {
+    private func checkHealth(finishing: Bool = false) {
         guard !ended else { return }
         if let echo {
             guard EchoCancellation.shared.valid(echo), let status = echo.status else { return fail(.interrupted) }
@@ -181,7 +191,12 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
             health.last = status.last
             switch health.check(at: CACurrentMediaTime(), connected: true, running: echo.running) {
             case .wait: break
-            case .restart: fail(.interrupted)
+            case .restart:
+                // No samples arrived. Retry the same route exactly once.
+                guard !finishing, !cancelled.withLock({ $0 }) else { return }
+                health.restarted = true
+                do { try echo.resume() }
+                catch { fail(.interrupted) }
             case .fail(let issue): fail(issue)
             }
             return
@@ -274,7 +289,7 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
     func finish() async throws -> [Float] {
         try await withCheckedThrowingContinuation { continuation in
             Self.queue.async { [self] in
-                if !ended && (echo != nil || !samples.isEmpty) { checkHealth() }
+                if !ended && (echo != nil || !samples.isEmpty) { checkHealth(finishing: true) }
                 if echo != nil {
                     let captured = close()
                     if let failure { continuation.resume(throwing: failure) }

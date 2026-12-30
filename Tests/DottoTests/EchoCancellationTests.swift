@@ -18,11 +18,22 @@ import Testing
     #expect(EchoRoute.eligible(selected: mic, input: mic, output: nil) == nil)
 }
 
-private func feed(_ buffer: EchoBuffer, _ values: [Float], channels: UInt32 = 1, extra: Int = 0) {
+@Test func rapidRouteRoundTripInvalidatesPreparedAndActiveAudio() {
+    let route = RouteGeneration()
+    let initial = route.current
+    route.invalidate()
+    let away = route.current
+    route.invalidate()
+    #expect(initial != away)
+    #expect(route.current != initial)
+    #expect(route.current != away)
+}
+
+private func feed(_ buffer: EchoBuffer, _ values: [Float], channels: UInt32 = 1, extra: Int = 0, now: Double = 1) {
     var samples = values
     samples.withUnsafeMutableBytes { bytes in
         buffer.receive(AudioBuffer(mNumberChannels: channels, mDataByteSize: UInt32(bytes.count),
-                                   mData: bytes.baseAddress), frames: values.count + extra)
+                                   mData: bytes.baseAddress), frames: values.count + extra, now: now)
     }
 }
 
@@ -33,9 +44,10 @@ private func feed(_ buffer: EchoBuffer, _ values: [Float], channels: UInt32 = 1,
     #expect(throws: CaptureFailure.stalled) { try first.result() }
     feed(first, [0.1, -0.25])
     let initial = try #require(first.status.first)
-    feed(first, [0.4, 0.5])
+    feed(first, [0.4, 0.5], now: 1.01)
+    #expect(initial == 1)
     #expect(first.status.first == initial)
-    #expect(try #require(first.status.last) >= initial)
+    #expect(first.status.last == 1.01)
     #expect(firstMeter.read() > 0)
     #expect(try first.result() == [0.1, -0.25, 0.4, 0.5])
     let nextMeter = Meter()
