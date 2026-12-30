@@ -16,6 +16,13 @@ enum Access: Equatable {
         return "System & App Protection Override"
     }
 
+    func statusSymbol(preparing: Bool) -> String {
+        switch self {
+        case .microphone, .control: "exclamationmark.circle"
+        case .ready, .shortcut: preparing ? "ellipsis.circle" : "waveform"
+        }
+    }
+
     var title: String {
         switch self {
         case .microphone: "Allow Microphone…"

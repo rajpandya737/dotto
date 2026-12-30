@@ -17,3 +17,13 @@ import Testing
     #expect(Access.controlName(.init(majorVersion: 27, minorVersion: 0, patchVersion: 0)) == "Device Control and Data Access")
     #expect(Access.controlName(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0)) == "System & App Protection Override")
 }
+
+@Test func onlyMissingPermissionsShowTheWarningIcon() {
+    for preparing in [false, true] {
+        #expect(Access.microphone.statusSymbol(preparing: preparing) == "exclamationmark.circle")
+        #expect(Access.control.statusSymbol(preparing: preparing) == "exclamationmark.circle")
+        let normal = preparing ? "ellipsis.circle" : "waveform"
+        #expect(Access.ready.statusSymbol(preparing: preparing) == normal)
+        #expect(Access.shortcut.statusSymbol(preparing: preparing) == normal)
+    }
+}

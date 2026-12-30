@@ -171,8 +171,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var disconnected: Bool { input != nil && !inputs.contains { $0.uid == input } }
 
     private func updateIcon() {
-        let attention = notice != nil || access != .ready || model == .failed || disconnected
-        let symbol = attention ? "exclamationmark.circle" : (model == .ready ? "waveform" : "ellipsis.circle")
+        let symbol = access.statusSymbol(preparing: model == .loading || model == .downloading)
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Dotto")
         image?.isTemplate = true
         item.button?.image = image
