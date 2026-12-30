@@ -49,8 +49,14 @@ struct Destination: @unchecked Sendable {
 
     func observedEdit(_ next: Destination, utf16Count: Int) -> Bool {
         guard sameField(as: next), let before = selection, let after = next.selection,
-              before.location >= 0, after.location > before.location, after.length == 0 else { return false }
-        return after.location - before.location == utf16Count
+              before.location >= 0, before.length >= 0, after.location > before.location,
+              after.length == 0, after.location - before.location == utf16Count else { return false }
+        // A cursor move alone can look like a paste. Check the size of the
+        // replacement too whenever the editor reported a character count.
+        guard let oldCount = characterCount else { return true }
+        guard let newCount = next.characterCount, before.length <= oldCount,
+              utf16Count <= newCount else { return false }
+        return oldCount - before.length == newCount - utf16Count
     }
 }
 
@@ -142,13 +148,17 @@ actor Delivery: TextDelivery {
             .intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
     }
 
-    // Observe only caret metadata. Never read the document or retry an ambiguous edit.
-    private func checkEdit(at target: Destination, count: Int) async -> DeliveryResult {
+    // A busy editor can process Command-V well after the event was posted.
+    // Only poll metadata. The deadline ends observation, never authorizes a restore.
+    private func checkEdit(at target: Destination, count: Int, postedPaste: Bool = false) async -> DeliveryResult {
         guard target.selection != nil else { return .unconfirmed }
-        for delay in [25, 75, 125] {
-            try? await Task.sleep(for: .milliseconds(delay))
-            guard let next = original(target) ?? destination(pid: target.pid),
-                  target.sameField(as: next) else { break }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let delays = postedPaste ? [25, 75, 125, 200, 300, 350, 400, 500] : [25, 75, 125]
+        for delay in delays {
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { break }
+            guard !Task.isCancelled, ContinuousClock.now <= deadline else { break }
+            guard let next = original(target) ?? destination(pid: target.pid) else { continue }
+            guard target.sameField(as: next) else { break }
             if target.observedEdit(next, utf16Count: count) { return .changed }
         }
         return .unconfirmed
@@ -194,13 +204,9 @@ actor Delivery: TextDelivery {
             await Clipboard.restore(snapshot, ifUnchanged: change)
             return failure == .awaitingFocus ? away(target) : failure
         }
-        if snapshot.items != nil {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(650))
-                Clipboard.restore(snapshot, ifUnchanged: change)
-            }
-        }
-        return await checkEdit(at: target, count: text.utf16.count)
+        let result = await checkEdit(at: target, count: text.utf16.count, postedPaste: true)
+        await Clipboard.finishPaste(result, restoring: snapshot, ifUnchanged: change)
+        return result
     }
 
     // A deferred delivery only uses this path. Copy, expiry and a new hold
@@ -252,12 +258,20 @@ enum Clipboard {
         let board = NSPasteboard.general
         guard !Task.isCancelled, board.changeCount == expected,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-        board.prepareForNewContents(with: .currentHostOnly)
-        guard board.setString(text, forType: .string) else { return nil }
-        return board.changeCount
+        let owned = board.prepareForNewContents(with: .currentHostOnly)
+        guard board.setString(text, forType: .string), board.changeCount == owned else { return nil }
+        return owned
     }
 
     static func unchanged(_ count: Int) -> Bool { NSPasteboard.general.changeCount == count }
+
+    // A posted key can still be queued after a timeout or cancellation. Leave
+    // the dictation in place for that read and never send a second paste.
+    static func finishPaste(_ result: DeliveryResult, restoring saved: Saved, ifUnchanged change: Int,
+                            board: NSPasteboard = .general) {
+        guard result == .changed, !Task.isCancelled else { return }
+        restore(saved, ifUnchanged: change, board: board)
+    }
 
     static func restore(_ saved: Saved, ifUnchanged change: Int, board: NSPasteboard = .general) {
         guard let copies = saved.items, board.changeCount == change else { return }
@@ -266,6 +280,7 @@ enum Clipboard {
             for (type, data) in copy { item.setData(data, forType: .init(type)) }
             return item
         }
+        guard board.changeCount == change else { return }
         board.clearContents()
         if !items.isEmpty { board.writeObjects(items) }
     }

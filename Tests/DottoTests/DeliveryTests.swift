@@ -28,13 +28,61 @@ import Testing
     let saved = Clipboard.snapshot(board)
     board.clearContents()
     board.setString("temporary", forType: .string)
-    Clipboard.restore(saved, ifUnchanged: board.changeCount, board: board)
+    Clipboard.finishPaste(.changed, restoring: saved, ifUnchanged: board.changeCount, board: board)
     #expect(board.string(forType: .string) == "before")
     let change = board.changeCount
     board.clearContents()
     board.setString("newer", forType: .string)
-    Clipboard.restore(saved, ifUnchanged: change, board: board)
+    Clipboard.finishPaste(.changed, restoring: saved, ifUnchanged: change, board: board)
     #expect(board.string(forType: .string) == "newer")
+}
+
+@Test @MainActor func latePasteStillReadsDictationAfterConfirmationTimesOut() async throws {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    try #require(board.setString("https://example.invalid/old-link", forType: .string))
+    let saved = Clipboard.snapshot(board)
+    try #require(saved.items != nil)
+    board.prepareForNewContents(with: .currentHostOnly)
+    try #require(board.setString("Fresh dictation", forType: .string))
+    let change = board.changeCount
+    Clipboard.finishPaste(.unconfirmed, restoring: saved, ifUnchanged: change, board: board)
+    // Model a queued Command-V that reads past the old 650 ms restore timer.
+    try await Task.sleep(for: .milliseconds(850))
+    #expect(board.changeCount == change)
+    #expect(board.string(forType: .string) == "Fresh dictation")
+}
+
+@Test @MainActor func cancellationAfterPostingDoesNotRestoreStaleText() async {
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    board.setString("before", forType: .string)
+    let saved = Clipboard.snapshot(board)
+    board.clearContents()
+    board.setString("delayed", forType: .string)
+    let change = board.changeCount
+    let task = Task { @MainActor in
+        Clipboard.finishPaste(.changed, restoring: saved, ifUnchanged: change, board: board)
+    }
+    task.cancel()
+    await task.value
+    #expect(board.string(forType: .string) == "delayed")
+}
+
+@Test func confirmingPasteChecksReplacementSizeWhenAvailable() {
+    let item = AXUIElementCreateApplication(getpid())
+    func field(_ location: Int, _ length: Int, count: Int?) -> Destination {
+        Destination(pid: getpid(), window: item, field: item,
+                    selection: CFRange(location: location, length: length), role: kAXTextAreaRole,
+                    terminal: false, bundleID: "com.openai.codex", characterCount: count)
+    }
+    let original = field(3, 2, count: 12)
+    let count = "a🌳b".utf16.count
+    #expect(!original.observedEdit(field(7, 0, count: 12), utf16Count: count))
+    #expect(!original.observedEdit(field(7, 0, count: nil), utf16Count: count))
+    #expect(original.observedEdit(field(7, 0, count: 14), utf16Count: count))
 }
 
 @Test func codexAlwaysUsesPasteEvenWithAnEditableSelection() {
