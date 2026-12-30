@@ -22,6 +22,14 @@ Dotto captures the focused field when you press the shortcut. A click or app swi
 
 If the document identifier is missing or the editor needs Command-V, Dotto waits up to 60 seconds for the original field and selection to regain focus. It listens for activation and window or field changes in the original app. If the app doesn't support those notifications, Dotto checks for focus twice a second during the wait. Moving the cursor in that field prevents the paste. Copying the dictation, starting a new hold or putting the Mac to sleep cancels the wait. Once Dotto sends a paste or makes an unconfirmed edit, it never repeats it automatically.
 
+### Slow pastes
+
+After sending Command-V, Dotto checks the original field for about two seconds. It looks for the expected cursor position and, when available, the change in character count after replacing a selection. It never reads the text of the field.
+
+Dotto supplies the text when macOS requests it. A clipboard manager can also request text, so Dotto requires both a read and the expected edit before restoring the previous clipboard. It checks clipboard ownership again before restoring anything.
+
+If the first paste is still unread, a second dictation goes to **Copy Dictation** for manual recovery. An unconfirmed paste can still read the original dictation for up to one minute. Dotto then clears its temporary item if it still owns the clipboard. An explicit copy remains yours.
+
 ## Model and software pins
 
 - Swift 6 language mode with SwiftPM 6.2 or later. [FluidAudio 0.18.5](https://github.com/FluidInference/FluidAudio/tree/84f3724aa6fd7b53cb90360270acdf0276665fb4) has no enabled optional traits. SwiftPM may still fetch its manifest's binary artifact during resolution.
