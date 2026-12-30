@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import os
 
 // Neither a successful AX setter nor posting a key event is a delivery receipt.
 // awaitingFocus permits a later attempt because nothing has been sent yet.
@@ -189,30 +190,29 @@ actor Delivery: TextDelivery {
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
               !text.contains(where: { $0.isNewline && target.terminal })
         else { return .manual }
-        let snapshot = await Clipboard.snapshot()
+        guard let snapshot = await Clipboard.shared.snapshot() else { return .manual }
         guard let now = destination(pid: target.pid), target.matches(now) else { return away(target) }
-        guard !Task.isCancelled, let change = await Clipboard.place(text, expected: snapshot.change, pid: target.pid)
+        guard !Task.isCancelled, let change = await Clipboard.shared.place(text, replacing: snapshot, pid: target.pid)
         else {
             return NSRunningApplication(processIdentifier: target.pid)?.isActive == false ? away(target) : .manual
         }
         // Check again after taking pasteboard ownership. Never broadcast Command-V.
         guard let last = destination(pid: target.pid), target.matches(last) else {
-            await Clipboard.restore(snapshot, ifUnchanged: change)
+            await Clipboard.shared.restore(ifUnchanged: change)
             return away(target)
         }
         if let failure = await Self.submitPaste(to: target.pid, change: change) {
-            await Clipboard.restore(snapshot, ifUnchanged: change)
+            await Clipboard.shared.restore(ifUnchanged: change)
             return failure == .awaitingFocus ? away(target) : failure
         }
         let result = await checkEdit(at: target, count: text.utf16.count, postedPaste: true)
-        await Clipboard.finishPaste(result, restoring: snapshot, ifUnchanged: change)
-        return result
+        return await Clipboard.shared.finishPaste(result, change: change)
     }
 
     // A deferred delivery only uses this path. Copy, expiry and a new hold
     // cancel it on the same actor, with no suspension between check and post.
     @MainActor private static func submitPaste(to pid: pid_t, change: Int) -> DeliveryResult? {
-        guard !Task.isCancelled, Clipboard.unchanged(change), CGPreflightPostEventAccess(),
+        guard !Task.isCancelled, Clipboard.shared.unchanged(change), CGPreflightPostEventAccess(),
               let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
@@ -227,15 +227,44 @@ actor Delivery: TextDelivery {
     }
 }
 
+// The pasteboard can request data from a different thread. A request alone
+// isn't proof of a paste (a clipboard manager can also ask for the string).
+private final class PasteText: NSObject, NSPasteboardItemDataProvider {
+    private let text: String
+    private let supplied = OSAllocatedUnfairLock(initialState: false)
+    var wasRead: Bool { supplied.withLock { $0 } }
+
+    init(_ text: String) { self.text = text }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        if item.setString(text, forType: type) { supplied.withLock { $0 = true } }
+    }
+}
+
 @MainActor
-enum Clipboard {
+final class Clipboard {
+    static let shared = Clipboard()
     struct Saved: Sendable {
         let change: Int
         let items: [[String: Data]]?
     }
 
-    static func snapshot(_ board: NSPasteboard = .general) -> Saved {
+    private let board: NSPasteboard
+    private var staged: (change: Int, payload: PasteText, previous: Saved)?
+    private var expiry: Task<Void, Never>?
+
+    init(_ board: NSPasteboard = .general) { self.board = board }
+
+    // Check for an outstanding read before snapshotting. Reading our own
+    // pending item here would fulfill its promise and hide a queued paste.
+    func snapshot() -> Saved? {
         let count = board.changeCount
+        if let staged, staged.change == count {
+            guard staged.payload.wasRead else { return nil }
+            // Never save the preceding dictation as the user's original copy.
+            return Saved(change: count, items: staged.previous.items)
+        }
         let unavailable = Saved(change: count, items: nil)
         // Reading protected clipboard data would introduce another permission prompt.
         if #available(macOS 15.4, *), board.accessBehavior != .alwaysAllow { return unavailable }
@@ -254,35 +283,68 @@ enum Clipboard {
         return Saved(change: count, items: result)
     }
 
-    static func place(_ text: String, expected: Int, pid: pid_t) -> Int? {
-        let board = NSPasteboard.general
-        guard !Task.isCancelled, board.changeCount == expected,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-        let owned = board.prepareForNewContents(with: .currentHostOnly)
-        guard board.setString(text, forType: .string), board.changeCount == owned else { return nil }
-        return owned
+    func place(_ text: String, replacing saved: Saved, pid: pid_t) -> Int? {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return stage(text, replacing: saved)
     }
 
-    static func unchanged(_ count: Int) -> Bool { NSPasteboard.general.changeCount == count }
-
-    // A posted key can still be queued after a timeout or cancellation. Leave
-    // the dictation in place for that read and never send a second paste.
-    static func finishPaste(_ result: DeliveryResult, restoring saved: Saved, ifUnchanged change: Int,
-                            board: NSPasteboard = .general) {
-        guard result == .changed, !Task.isCancelled else { return }
-        restore(saved, ifUnchanged: change, board: board)
+    func stage(_ text: String, replacing saved: Saved) -> Int? {
+        let payload = PasteText(text)
+        let item = NSPasteboardItem()
+        guard item.setDataProvider(payload, forTypes: [.string]),
+              !Task.isCancelled, board.changeCount == saved.change else { return nil }
+        let change = board.prepareForNewContents(with: .currentHostOnly)
+        staged = (change, payload, saved)
+        expiry?.cancel()
+        guard board.changeCount == change, board.writeObjects([item]), board.changeCount == change else {
+            restore(ifUnchanged: change)
+            return nil
+        }
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            self?.expire(change)
+        }
+        return change
     }
 
-    static func restore(_ saved: Saved, ifUnchanged change: Int, board: NSPasteboard = .general) {
-        guard let copies = saved.items, board.changeCount == change else { return }
-        let items = copies.map { copy in
+    func unchanged(_ change: Int) -> Bool {
+        staged?.change == change && board.changeCount == change
+    }
+
+    // After posting, a timeout or cancellation must leave the string available
+    // for a delayed read. Restore only after both a read and an observed edit.
+    func finishPaste(_ result: DeliveryResult, change: Int) -> DeliveryResult {
+        guard result == .changed, !Task.isCancelled, staged?.change == change,
+              staged?.payload.wasRead == true else { return .unconfirmed }
+        if staged?.previous.items != nil { restore(ifUnchanged: change) }
+        return .changed
+    }
+
+    func expire(_ change: Int) {
+        guard staged?.change == change else { return }
+        // Never put an old link back in the path of a still-queued Command-V.
+        if board.changeCount == change { board.clearContents() }
+        staged = nil
+        expiry?.cancel()
+        expiry = nil
+    }
+
+    func restore(ifUnchanged change: Int) {
+        guard let staged, staged.change == change else { return }
+        defer {
+            self.staged = nil
+            expiry?.cancel()
+            expiry = nil
+        }
+        guard board.changeCount == change else { return }
+        let items = (staged.previous.items ?? []).map { copy in
             let item = NSPasteboardItem()
             for (type, data) in copy { item.setData(data, forType: .init(type)) }
             return item
         }
         guard board.changeCount == change else { return }
-        board.clearContents()
-        if !items.isEmpty { board.writeObjects(items) }
+        let owned = board.clearContents()
+        if !items.isEmpty, board.changeCount == owned { board.writeObjects(items) }
     }
 }
 

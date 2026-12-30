@@ -26,7 +26,9 @@ If the document identifier is missing or the editor needs Command-V, Dotto waits
 
 After sending Command-V, Dotto checks the original field for about two seconds. It looks for the expected cursor position and, when available, the change in character count after replacing a selection. It never reads the text of the field.
 
-Dotto restores the previous clipboard only after it sees the edit and only if the clipboard still belongs to Dotto. If the editor is still busy or the edit cannot be confirmed, the dictation stays on the clipboard so a queued paste can read it. A newer copy takes priority. Dotto keeps **Copy Dictation** available for one minute after an unconfirmed edit.
+Dotto supplies the text when macOS requests it. A clipboard manager can also request text, so Dotto requires both a read and the expected edit before restoring the previous clipboard. It checks clipboard ownership again before restoring anything.
+
+If the first paste is still unread, a second dictation goes to **Copy Dictation** for manual recovery. An unconfirmed paste can still read the original dictation for up to one minute. Dotto then clears its temporary item if it still owns the clipboard. An explicit copy remains yours.
 
 ## Model and software pins
 
