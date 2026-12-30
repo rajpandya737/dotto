@@ -1,311 +1,280 @@
 import AppKit
+import AVFoundation
+import OSLog
 
-@main
-enum Dotto {
-    @MainActor static func main() {
+@main @MainActor
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var item: NSStatusItem!
+    private let keyboard = Keyboard()
+    private lazy var dictation = Dictation()
+    private var shortcut = Shortcut(rawValue: UserDefaults.standard.integer(forKey: "dictationKeyCode")) ?? .rightOption
+    private var input = UserDefaults.standard.dictionary(forKey: "inputDevice")?["uid"] as? String
+    private var inputs = [Microphone]()
+    private var inputLoad: Task<Void, Never>?
+    private var access = Access.microphone
+    private var notice: String?
+    private enum Model { case loading, downloading, ready, failed }
+    private var model = Model.loading
+    private var menuOpen = false
+    private var sleeping = false
+
+    static func main() {
         let app = NSApplication.shared
-        let delegate = App()
         app.setActivationPolicy(.accessory)
+        let delegate = App()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
-}
-
-@MainActor
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let microphone = Microphone()
-    private let recognizer = Recognizer()
-    private let shortcut = Shortcut()
-    private let bubble = RecordingBubble()
-    private var session = Session()
-    private var destination: Destination?
-    private enum ModelState { case loading, downloading, ready, failed }
-    private var modelState = ModelState.loading
-    private var sleeping = false
-    private var reopening = false
-    private var watchdog: Task<Void, Never>?
-    private var permissionCheck: Timer?
-    private let shortcutMenu = ShortcutMenu()
-    private let inputMenu = InputDeviceMenu()
-    private let reminder = NSMenuItem(title: "Use a different shortcut from Presspeech", action: nil, keyEquivalent: "")
-
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let message = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let grant = NSMenuItem(title: "", action: #selector(allow), keyEquivalent: "")
-    private let help = NSMenuItem(title: "Already enabled?", action: #selector(permissionHelp), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--check-permissions") {
+            let mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            let ax = AXIsProcessTrusted()
+            let post = ax && CGPreflightPostEventAccess()
+            let tap = ax && keyboard.start()
+            print("microphone=\(mic) accessibility=\(ax) post=\(post) tap=\(tap)")
+            keyboard.stop()
+            NSApp.terminate(nil)
+            return
+        }
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
         menu.delegate = self
-        menu.addItem(message)
-        grant.target = self
-        grant.isHidden = true
-        menu.addItem(grant)
-        help.target = self
-        help.isHidden = true
-        menu.addItem(help)
-        shortcutMenu.choose = { [weak self] key in self?.changeShortcut(to: key) }
-        menu.addItem(shortcutMenu.item)
-        inputMenu.choose = { [weak self] device in
-            guard let self, session.phase == .idle, !shortcut.held else { return }
-            inputMenu.select(device)
-            updateReadiness()
-        }
-        menu.addItem(inputMenu.item)
-        reminder.isHidden = true
-        menu.addItem(reminder)
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Dotto", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.autoenablesItems = false
         item.menu = menu
-        shortcut.onEvent = { [weak self] action in self?.handle(action) }
+        keyboard.select(shortcut)
+        keyboard.onSignal = { [weak self] signal in
+            // Leave the tap immediately. AppKit and AVFoundation calls run outside it.
+            DispatchQueue.main.async { self?.handle(signal) }
+        }
+        dictation.notify = { [weak self] message in
+            self?.notice = message
+            self?.updateIcon()
+        }
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            center.addObserver(self, selector: #selector(suspend(_:)), name: name, object: nil)
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
+                     NSWorkspace.screensDidSleepNotification] {
+            center.addObserver(self, selector: #selector(sleep), name: name, object: nil)
         }
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            center.addObserver(self, selector: #selector(resume(_:)), name: name, object: nil)
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification,
+                     NSWorkspace.screensDidWakeNotification] {
+            center.addObserver(self, selector: #selector(wake), name: name, object: nil)
         }
-        loadModel()
+        center.addObserver(self, selector: #selector(focus), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(devicesChanged), name: name, object: nil)
+        }
+        refreshInputs()
+        refreshAccess()
+        prepare()
+        if !UserDefaults.standard.bool(forKey: "didRequestAccess") {
+            UserDefaults.standard.set(true, forKey: "didRequestAccess")
+            Task {
+                if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                    _ = await AVCaptureDevice.requestAccess(for: .audio)
+                }
+                refreshAccess()
+                if access == .control {
+                    _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+                }
+            }
+        }
     }
 
-    private func loadModel() {
-        modelState = .loading
-        updateReadiness()
+    @objc private func prepare() {
+        model = .loading
+        updateIcon()
         Task {
             do {
-                do {
-                    try await recognizer.prepare()
-                } catch ModelStore.Failure.needsDownload {
-                    let alert = NSAlert()
-                    alert.messageText = "Download the speech model?"
-                    alert.informativeText = "Dotto needs Parakeet TDT v3, a 461 MiB download from Hugging Face. After setup, dictation works offline."
-                    alert.addButton(withTitle: "Download")
-                    alert.addButton(withTitle: "Quit")
-                    NSApp.activate()
-                    guard alert.runModal() == .alertFirstButtonReturn else {
-                        NSApp.terminate(nil)
-                        return
+                try await dictation.speech.prepare { [weak self] in
+                    Task { @MainActor in
+                        if self?.model == .loading {
+                            self?.model = .downloading
+                            self?.updateIcon()
+                        }
                     }
-                    modelState = .downloading
-                    updateReadiness()
-                    try await recognizer.prepare(allowDownload: true)
                 }
-                modelState = .ready
+                model = .ready
+                log.notice("Model ready")
             } catch {
-                modelState = .failed
-                let alert = NSAlert()
-                alert.messageText = "Couldn’t set up dictation"
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                model = .failed
+                log.error("Could not install or load the pinned speech model")
             }
-            updateReadiness()
+            updateIcon()
         }
     }
 
-    private func display(_ status: String? = nil, _ symbol: String = "dot.circle",
-                         recording: Bool = false) {
-        let text = status ?? "Hold \(shortcut.key.title) to dictate"
-        message.title = text
-        item.button?.toolTip = text
-        item.button?.setAccessibilityLabel("Dotto. " + text)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
+    private func refreshAccess() {
+        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        let trusted = AXIsProcessTrusted()
+        let canPost = trusted && CGPreflightPostEventAccess()
+        if mic == .authorized && canPost && !sleeping {
+            keyboard.start()
+        } else {
+            keyboard.stop()
+            dictation.cancel()
+        }
+        let verified = Access.status(mic: mic, trusted: trusted, canPost: canPost, listening: keyboard.active)
+        if access != verified {
+            log.notice("Permissions mic=\(mic == .authorized) AX=\(trusted) post=\(canPost) tap=\(self.keyboard.active)")
+        }
+        access = verified
+        updateIcon()
+    }
+
+    private func handle(_ signal: KeyState.Signal) {
+        switch signal {
+        case .press:
+            guard !menuOpen, !sleeping, model == .ready, access == .ready else { return }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized, AXIsProcessTrusted()
+            else { return refreshAccess() }
+            dictation.press(uid: input)
+        case .release: dictation.release()
+        case .cancel:
+            if dictation.phase == .recording { dictation.cancel() }
+        }
+    }
+
+    @objc private func sleep() {
+        sleeping = true
+        keyboard.stop()
+        dictation.cancel()
+        dictation.clearPending()
+    }
+
+    @objc private func wake() {
+        sleeping = false
+        refreshInputs()
+        refreshAccess()
+    }
+
+    @objc private func focus(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        dictation.changedFocus(to: app?.processIdentifier)
+        if access != .ready && !sleeping { refreshAccess() }
+    }
+
+    @objc nonisolated private func devicesChanged() {
+        Task { @MainActor in self.refreshInputs() }
+    }
+
+    private func refreshInputs() {
+        inputLoad?.cancel()
+        inputLoad = Task {
+            let devices = await Task.detached(priority: .utility) { Microphone.inputs() }.value
+            guard !Task.isCancelled else { return }
+            inputs = devices
+            updateIcon()
+        }
+    }
+
+    private var disconnected: Bool { input != nil && !inputs.contains { $0.uid == input } }
+
+    private func updateIcon() {
+        let attention = notice != nil || access != .ready || model == .failed || disconnected
+        let symbol = attention ? "exclamationmark.circle" : (model == .ready ? "waveform" : "ellipsis.circle")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Dotto")
         image?.isTemplate = true
         item.button?.image = image
-        item.button?.contentTintColor = recording ? .systemRed : nil
+        item.button?.toolTip = notice ?? (access == .ready ? "Dotto" : access.title)
     }
+
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuOpen = false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let available = session.phase == .idle && !shortcut.held
-        // The normal permission timer can pause while a menu is tracking.
-        if available, modelState == .ready, !help.isHidden { updateReadiness() }
-        shortcutMenu.update(selected: shortcut.key, available: available)
-        inputMenu.refresh(available: available)
-        reminder.isHidden = !NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier == "com.local.presspeech" || $0.bundleIdentifier == "com.rajpandya.presspeech"
+        refreshAccess()
+        menu.removeAllItems()
+        func add(_ title: String, _ action: Selector? = nil, to parent: NSMenu? = nil) -> NSMenuItem {
+            let row = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            row.target = self
+            row.isEnabled = action != nil
+            (parent ?? menu).addItem(row)
+            return row
         }
+        switch model {
+        case .loading: _ = add("Preparing Parakeet…")
+        case .downloading: _ = add("Downloading Parakeet · 483 MB…")
+        case .failed: _ = add("Retry Model Setup…", #selector(prepare))
+        case .ready: _ = add("Hold \(shortcut.name) to dictate")
+        }
+        if access != .ready {
+            _ = add(access.title, #selector(requestAccess))
+            _ = add("Permission Help…", #selector(help))
+        }
+        if let notice { _ = add(notice) }
+        if disconnected { _ = add("Selected microphone disconnected") }
+        if dictation.pending != nil { _ = add("Copy Dictation", #selector(copyText)) }
+        menu.addItem(.separator())
+        let keys = NSMenu()
+        keys.autoenablesItems = false
+        let shortcutRow = add("Shortcut")
+        shortcutRow.submenu = keys
+        shortcutRow.isEnabled = true
+        for option in Shortcut.allCases {
+            if option == .f1 { keys.addItem(.separator()) }
+            let row = add(option.name, #selector(selectKey), to: keys)
+            row.tag = option.rawValue
+            row.state = option == shortcut ? .on : .off
+        }
+        let devices = NSMenu()
+        let deviceRow = add("Input Device")
+        deviceRow.submenu = devices
+        deviceRow.isEnabled = true
+        let system = add("System Default", #selector(selectInput), to: devices)
+        system.state = input == nil ? .on : .off
+        for mic in inputs {
+            let row = add(mic.name, #selector(selectInput), to: devices)
+            row.representedObject = mic.uid
+            row.state = input == mic.uid ? .on : .off
+        }
+        menu.addItem(.separator())
+        add("Quit Dotto", #selector(quit)).keyEquivalent = "q"
     }
 
-    private func changeShortcut(to key: TriggerKey) {
-        guard session.phase == .idle, !shortcut.held else { return }
-        if Access.missing(for: key) != nil { disable() }
-        if !shortcut.select(key) {
-            let alert = NSAlert()
-            alert.messageText = "Couldn’t use \(key.title)"
-            alert.informativeText = "Another shortcut may already use that key. Dotto kept \(shortcut.key.title)."
-            alert.runModal()
+    @objc private func requestAccess() {
+        if access == .shortcut {
+            refreshAccess()
+            if access == .shortcut { notice = "Shortcut unavailable. Choose another key." }
+            return
         }
-        updateReadiness()
+        access.request { [weak self] in self?.refreshAccess() }
+    }
+    @objc private func help() { access.help() }
+
+    @objc private func selectKey(_ sender: NSMenuItem) {
+        guard let key = Shortcut(rawValue: sender.tag) else { return }
+        shortcut = key
+        keyboard.select(key)
+        notice = nil
+        refreshAccess()
+        UserDefaults.standard.set(key.rawValue, forKey: "dictationKeyCode")
     }
 
-    private func updateReadiness() {
-        guard !sleeping, !reopening else { return }
-        permissionCheck?.invalidate()
-        permissionCheck = nil
-        grant.isHidden = true
-        grant.representedObject = nil
-        help.isHidden = true
-        if modelState == .failed {
-            disable()
-            display("Couldn’t load Parakeet v3", "exclamationmark.circle")
-            grant.title = "Retry Model Setup"
-            grant.isHidden = false
-        } else if modelState == .downloading {
-            display("Downloading Parakeet v3…", "arrow.down.circle")
-        } else if modelState == .loading {
-            display("Loading Parakeet…", "ellipsis.circle")
-        } else if let missing = Access.missing(for: shortcut.key) {
-            disable()
-            let title = missing.paneTitle()
-            display(missing == .accessibility ? "Allow Dotto to paste text" : "Dotto needs " + title,
-                    "exclamationmark.circle")
-            grant.title = (missing == .accessibility ? "Open " : "Enable ") + title + "…"
-            grant.representedObject = missing
-            grant.isHidden = false
-            help.isHidden = false
-            permissionCheck = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.updateReadiness() }
-            }
-        } else if shortcut.start() {
-            if session.phase == .idle { display() }
-        } else if shortcut.key.isFunctionKey {
-            display("\(shortcut.key.title) unavailable. Choose another shortcut.", "exclamationmark.circle")
+    @objc private func selectInput(_ sender: NSMenuItem) {
+        input = sender.representedObject as? String
+        if let input {
+            UserDefaults.standard.set(["uid": input, "name": sender.title], forKey: "inputDevice")
         } else {
-            display("Reopen Dotto after granting Input Monitoring", "exclamationmark.circle")
-            help.isHidden = false
+            UserDefaults.standard.removeObject(forKey: "inputDevice")
+        }
+        notice = nil
+        updateIcon()
+    }
+
+    @objc private func copyText() {
+        guard let text = dictation.pending else { return }
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(text, forType: .string) {
+            dictation.clearPending()
+            notice = nil
+            updateIcon()
         }
     }
 
-    @objc private func allow() {
-        if modelState == .failed { loadModel(); return }
-        // A permission may have changed while the menu was open.
-        guard let displayed = grant.representedObject as? Access,
-              Access.missing(for: shortcut.key) == displayed else { updateReadiness(); return }
-        displayed.request()
-    }
-
-    @objc private func permissionHelp() {
-        guard session.phase == .idle, !sleeping, !reopening else { return }
-        updateReadiness()
-        guard !help.isHidden else { return }
-        // If all checks passed but the modifier event tap failed, offer the input guide.
-        let permission = grant.representedObject as? Access ?? .input
-        permissionCheck?.invalidate()
-        let guide = PermissionGuide(permission: permission, appURL: Bundle.main.bundleURL)
-        NSApp.activate()
-        let response = guide.alert().runModal()
-        updateReadiness()
-        guard !help.isHidden, !sleeping, !reopening,
-              (grant.representedObject as? Access ?? .input) == permission else { return }
-        switch response {
-        case .alertFirstButtonReturn: guide.openSettings()
-        case .alertThirdButtonReturn: reopen()
-        default: break
-        }
-    }
-
-    private func reopen() {
-        reopening = true
-        disable()
-        let config = NSWorkspace.OpenConfiguration()
-        config.createsNewApplicationInstance = true
-        config.activates = false
-        Task {
-            let next = try? await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
-            if let next, next.processIdentifier != ProcessInfo.processInfo.processIdentifier, !next.isTerminated {
-                NSApp.terminate(nil)
-            } else {
-                reopening = false
-                updateReadiness()
-                display("Couldn’t reopen Dotto. Quit and open it from Finder.", "exclamationmark.circle")
-            }
-        }
-    }
-
-    @objc private func suspend(_ notification: Notification) {
-        sleeping = true
-        disable()
-    }
-
-    @objc private func resume(_ notification: Notification) {
-        sleeping = false
-        updateReadiness()
-    }
-
+    @objc private func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
-        suspend(notification)
-    }
-
-    private func disable() {
-        shortcut.stop()
-        cancel()
-    }
-
-    private func cancel() {
-        watchdog?.cancel()
-        watchdog = nil
-        if session.finish(session.id) { microphone.cancel(session.id) }
-        bubble.hide()
-        destination = nil
-    }
-
-    private func handle(_ event: Shortcut.Event) {
-        guard shortcut.isActive else { return }
-        switch event {
-        case .down:
-            guard Access.missing(for: shortcut.key) == nil else { updateReadiness(); return }
-            guard let id = session.press() else { return }
-            display("Opening microphone…", "circle.dotted")
-            microphone.start(id, device: inputMenu.selected, ready: { [weak self] samples in
-                guard let self, session.id == id, session.phase == .holding else { return }
-                bubble.listen(to: samples)
-                display("Listening", "record.circle.fill", recording: true)
-            }, failed: { [weak self] in
-                guard let self, session.id == id, session.phase == .holding || session.phase == .draining else { return }
-                cancel()
-                display("Microphone unavailable. Reconnect it or change Input Device.", "exclamationmark.circle")
-            })
-            // The microphone starts on its own queue while we identify the destination.
-            destination = Destination.current()
-            watchdog = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                guard let self, session.id == id, session.phase == .holding else { return }
-                cancel()
-                display("Recording stopped after two minutes", "exclamationmark.circle")
-            }
-        case .up:
-            guard let id = session.release() else { return }
-            bubble.release()
-            watchdog?.cancel()
-            watchdog = nil
-            display("Transcribing…", "ellipsis.circle")
-            Task { await finish(id) }
-        case .interrupted:
-            cancel()
-            display("Shortcut interrupted. Try again.", "exclamationmark.circle")
-        }
-    }
-
-    private func finish(_ id: UInt64) async {
-        do {
-            let samples = try await microphone.finish(id)
-            guard session.beginDecoding(id) else { return }
-            let text = try await recognizer.transcribe(samples)
-            guard session.finish(id) else { return }
-            bubble.hide()
-            defer { destination = nil }
-            guard !text.isEmpty else { display("No speech detected. Try again.", "exclamationmark.circle"); return }
-            switch Destination.deliver(text, to: destination) {
-            case .sent: display()
-            case .copied: display("Text copied. Press ⌘V to paste.", "doc.on.doc")
-            case .unavailable: display("Couldn’t copy text", "exclamationmark.circle")
-            }
-        } catch {
-            guard session.finish(id) else { return }
-            bubble.hide()
-            destination = nil
-            display(error is MicError ? "No usable audio. Try again." : "Transcription failed. Try again.",
-                    "exclamationmark.circle")
-        }
+        keyboard.stop()
+        dictation.cancel()
     }
 }

@@ -1,89 +1,37 @@
-<h1 align="center">
-  <img src="Docs/dotto.png" width="80" alt=""><br>
-  Dotto
-</h1>
+# Dotto
 
-<p align="center">
-  Offline dictation for Mac. Hold a key to talk. Release to paste.
-</p>
+Hold **Right Option** in a text field. Speak when the dot turns red. Release the key to insert the text. A gray dot means the microphone is still starting. AirPods can take longer to connect.
 
-<p align="center">
-  <img src="Docs/platforms.svg" alt="macOS 14 or later · Apple silicon · Swift 6">
-</p>
+![Dotto starting the mic, recording and transcribing](Docs/indicator.png)
 
-<p align="center">
-  <a href="#install"><strong>Install from source</strong></a>
-</p>
+Dotto runs in the menu bar on Apple silicon Macs with macOS 14 or later. The shortcut and input menus are its only settings. Choose System Default to follow macOS at the start of each hold. Selecting a specific microphone affects only Dotto. If that mic disconnects, reconnect it or choose another input.
 
-https://github.com/user-attachments/assets/6260e801-b80e-4a3a-adb2-d0a5d33166f6
+## Install from source
 
-Click in a text field, hold <kbd>Right Option</kbd> and speak when the red dot appears. Dotto pastes the transcript into that field when you let go.
+1. Install Apple's command line tools with Swift 6.2 or later. Open **Install.command** in this folder.
+2. If Keychain asks, allow **codesign** to use **Dotto Local Signing**. The installer creates this signing key on your Mac. Keep it for updates.
+3. Allow Microphone and Accessibility when macOS asks. macOS 27.0 through 27.2 calls Accessibility **Device Control and Data Access**. On macOS 27.3, look for **System & App Protection Override** and allow the apps where you dictate. The menu shows which access is missing.
+4. Wait for the waveform icon. Dotto checks a local copy of Parakeet or downloads about 483 MB of model files on first use. Speech recognition works offline once setup finishes.
 
-Inspired by [Presspeech](https://github.com/rcourtman/presspeech), Dotto uses the same Parakeet TDT v3 model with less memory overhead at startup. [FluidAudio](https://github.com/FluidInference/FluidAudio) runs it locally through Core ML. Dotto saves no recordings or transcript history.
+The app lives in `~/Applications/Dotto.app`. To update, quit Dotto, get the new source and open **Install.command** again. Updates check the signing requirements before swapping the two bundles. An old ad hoc build may need one new approval. No installer edits system trust settings or resets permissions.
 
-## Install
+For F1 through F12, your keyboard may require holding Fn to send a function key. Choose a key that macOS and your other apps leave available.
 
-**Dotto is still in development.** There's no stable release yet. The command below builds the latest code on `main`.
+## If something goes wrong
 
-You'll need an Apple silicon Mac running macOS 14 or later and Swift 6. To install the Apple command line tools, run `xcode-select --install`.
+- **The permission switch is on but Dotto still asks.** Quit Dotto. In System Settings, open Privacy & Security, then the pane named in Dotto's menu. If you just changed signing identities, remove only the stale Dotto entry where macOS offers that option. Add the installed copy in your Applications folder, enable it and reopen Dotto. Input Monitoring is unnecessary.
+- **No text appeared.** Open the Dotto menu. If it offers **Copy Dictation**, copy the text within one minute, before your next hold. Check the destination before pasting. Dotto will never automatically try the same paste twice.
+- **A word was cut off.** Wait for the red dot before speaking. The microphone is off between holds. Dotto keeps a 115 ms tail after release. A single hold has a ten-minute safety limit.
+- **Model setup failed.** Check free space and the network, then choose **Retry Model Setup**. Dotto reuses valid files and replaces damaged files only after checking their hashes.
 
-```sh
-git clone https://github.com/rajpandya737/dotto.git &&
-  ./dotto/install.sh && open ~/Applications/Dotto.app
-```
+## Privacy and insertion
 
-The [installer](install.sh) builds Dotto in `~/Applications`. It verifies the cached Parakeet TDT v3 model or downloads about 461 MiB from Hugging Face. Once installed, Dotto works offline.
+Audio stays in memory. Dotto does not write recordings, keep a transcript history or send speech to a server. The only network work in the app is fetching missing model files from the pinned Hugging Face repository. Diagnostics contain timing, permission status and completion events.
 
-## First use
+Dotto checks the original process, window, focused field and available selection range. It refuses secure fields and unverified destinations. It first asks Accessibility to replace the selection in that field. For editors that do not support this operation and for terminals, it can send a single Command-V to the original process after rechecking focus. There is no system receipt for that paste. Check the result before using Copy Dictation.
 
-1. Click Dotto in the menu bar. Follow each prompt to allow recording and pasting. Modifier keys also need **Input Monitoring**. When Dotto is ready, the menu shows which key to hold.
-2. Under **Input Device**, keep **System Default** to follow macOS or pick a mic just for Dotto. If that mic disconnects, reconnect it or choose another.
-3. Use **Change Shortcut** to pick either side of Option, Control, Shift or Command. You can also choose Fn / Globe or F1 through F20.
-4. Make sure no other app uses the same keyboard shortcut.
+Direct insertion leaves the clipboard alone. For Command-V, Dotto restores small readable clipboards when no later copy has occurred. If macOS would ask for clipboard access, or the clipboard cannot be saved safely, the dictation remains on the clipboard. Clipboard managers may retain it. Dotto never requests permission to read your clipboard.
 
-Each transcript replaces the contents of your clipboard. If you switch windows before the paste, press <kbd>⌘</kbd> + <kbd>V</kbd> to paste it yourself.
+## Engineering
 
-### If a permission looks enabled but Dotto still asks
-
-An update can leave a switch pointing to an older build. In Dotto’s menu, choose **Already enabled?** → **Show App and Open Settings**. Finder selects the exact copy of Dotto you’re running.
-
-1. In the pane that opens, select Dotto and click **−** to remove the old entry.
-2. Click **+** and drag Dotto from Finder into the file picker. You can also press **⇧⌘G** and enter `~/Applications/Dotto.app`.
-3. Click **Open** and turn on Dotto. If needed, choose **Already enabled?** → **Reopen Dotto**.
-
-For **Microphone**, use **Check Microphone Access** instead. If Dotto is already on, switch it off and back on, then reopen Dotto.
-
-<details>
-<summary>Which setting lets Dotto paste?</summary>
-
-Dotto checks the focused field before sending ⌘V. The name of this permission under **Privacy & Security** depends on macOS.
-
-| macOS | Setting |
-| --- | --- |
-| 14 through 26 | Accessibility |
-| 27.0 through 27.2 | Device Control and Data Access |
-| 27.3 and later | System & App Protection Override |
-
-</details>
-
-<details>
-<summary>Updating Dotto</summary>
-
-To update, quit Dotto and run these commands inside the `dotto` folder. They also work if you installed from the old `v1.0.0` tag.
-
-```sh
-git switch main && git pull --ff-only &&
-  ./install.sh && open ~/Applications/Dotto.app
-```
-
-The installer warns if the new build doesn’t match the previous app’s signing identity. It never resets privacy settings.
-
-If you already have a code signing certificate, you can use the same identity on every install to help macOS recognize updates. Find the identity with `security find-identity -v -p codesigning` and use its fingerprint in place of `YOUR_IDENTITY`.
-
-```sh
-DOTTO_SIGNING_IDENTITY="YOUR_IDENTITY" ./install.sh
-```
-
-The first switch from local signing to a certificate may require fresh approval. The installer won’t silently replace a certificate-signed copy with an ad hoc build.
-
-</details>
+[Design and verification notes](Docs/Engineering.md) cover the capture pipeline, tests, measurements, signing and public releases.

@@ -1,289 +1,241 @@
+import Accelerate
 import AVFoundation
-import Foundation
+import CoreAudio
 import OSLog
+import QuartzCore
 
-enum MicError: Error { case unavailable, format, conversion, interrupted, tooShort }
+struct Microphone: Sendable, Equatable {
+    let uid: String
+    let name: String
+    let bluetooth: Bool
 
-/// Runs on the input queue. Invalidate the samples before notifying the app
-/// so a racing key-up cannot deliver a partial recording.
-final class CaptureMonitor {
-    enum Failure: String { case engineStopped, deviceChanged, formatChanged, stalled }
-
-    let samples: Samples
-    private let uid: String?
-    private let format: AVAudioFormat
-    private var failed: ((Failure) -> Void)?
-
-    init(uid: String?, format: AVAudioFormat, failed: @escaping (Failure) -> Void) throws {
-        self.uid = uid
-        self.format = format
-        self.samples = try Samples(input: format)
-        self.failed = failed
+    static func inputs() -> [Microphone] {
+        AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified)
+            .devices.filter(\.isConnected).map {
+                Microphone(uid: $0.uniqueID, name: $0.localizedName,
+                           bluetooth: $0.transportType == kAudioDeviceTransportTypeBluetooth ||
+                                      $0.transportType == kAudioDeviceTransportTypeBluetoothLE)
+            }
     }
 
-    func checkRoute(uid active: String?, format current: AVAudioFormat) {
-        guard let uid, uid == active else { return interrupt(.deviceChanged) }
-        guard format == current else { return interrupt(.formatChanged) }
-    }
-
-    func checkProgress(running: Bool, since time: TimeInterval) {
-        guard running else { return interrupt(.engineStopped) }
-        guard samples.hasAudio(since: time) else { return interrupt(.stalled) }
-    }
-
-    func interrupt(_ reason: Failure) {
-        guard let failed else { return }
-        self.failed = nil
-        samples.discard()
-        failed(reason)
+    // Snapshot the system input once per hold. No HAL properties are ever written.
+    static func defaultUID() -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0,
+                                         nil, &size, &device) == noErr, device != 0 else { return nil }
+        address.mSelector = kAudioDevicePropertyDeviceUID
+        var uid: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout.size(ofValue: uid))
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &uid) == noErr else { return nil }
+        return uid?.takeRetainedValue() as String?
     }
 }
 
-/// Engine creation, route changes and teardown run on one serial queue.
-/// Each tap owns its converter and sink. A retired tap can never write into
-/// the next utterance, even if its last render callback is still in flight.
-final class Microphone: @unchecked Sendable {
-    typealias Callback = @MainActor @Sendable () -> Void
-    private let log = Logger(subsystem: "com.rajpandya.dotto", category: "Microphone")
-    private let queue = DispatchQueue(label: "Dotto.input", qos: .userInitiated)
-    private var stream: Stream?
+enum CaptureFailure: Error, Equatable {
+    case unavailable, interrupted, stalled, invalidFormat, limit
 
-    private final class Stream {
-        let id: UInt64
-        let engine = AVAudioEngine()
-        var input: AVAudioInputNode?
-        var monitor: CaptureMonitor?
-        var observer: NSObjectProtocol?
-        init(id: UInt64) { self.id = id }
+    var message: String {
+        switch self {
+        case .unavailable: "Reconnect the selected microphone or choose another input."
+        case .interrupted: "Recording stopped. Check the microphone and try again."
+        case .stalled: "No audio arrived. Check the input and try again."
+        case .invalidFormat: "This microphone could not supply audio. Choose another input."
+        case .limit: "Recording stopped after 10 minutes. Try shorter sections."
+        }
+    }
+}
+
+struct CaptureHealth {
+    let start: Double
+    var last: Double?
+    var restarted = false
+
+    enum Action: Equatable { case wait, restart, fail(CaptureFailure) }
+
+    func check(at now: Double, connected: Bool, running: Bool) -> Action {
+        guard connected else { return .fail(.unavailable) }
+        // Route changes can stop and resume I/O while a headset negotiates its rate.
+        if let last {
+            if now - last < 0.85 { return .wait }
+            return .fail(running ? .stalled : .interrupted)
+        }
+        if !running && !restarted && now - start > 0.45 { return .restart }
+        return now - start > 3.5 ? .fail(.stalled) : .wait
+    }
+}
+
+final class Meter: Sendable {
+    private let level = OSAllocatedUnfairLock(initialState: Float(-1))
+
+    func update(_ samples: UnsafePointer<Float>, count: Int) {
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(count))
+        let value = min(1, max(0, (20 * log10f(max(rms, 0.00001)) + 57) / 45))
+        level.withLock { $0 = max(value, $0 * 0.82) }
     }
 
-    func start(_ id: UInt64, device: InputDevice?, ready: @escaping @MainActor @Sendable (Samples) -> Void,
-               failed: @escaping Callback) {
-        queue.async { [self] in
-            close()
-            let current = Stream(id: id)
-            stream = current
-            let engine = current.engine
-            do {
-                let deviceID = try device?.resolve()
-                let input = engine.inputNode
-                if let deviceID { try InputDevice.route(deviceID, to: input) }
-                let format = input.inputFormat(forBus: 0)
-                let uid = InputDevice.currentUID(of: input)
-                if let device, uid != device.uid { throw MicError.unavailable }
-                let monitor = try CaptureMonitor(uid: uid, format: format) { [weak self] reason in
-                    guard let self, self.stream?.id == id else { return }
-                    self.log.error("Recording interrupted (\(reason.rawValue, privacy: .public))")
-                    self.close()
-                    DispatchQueue.main.async { failed() }
-                }
-                let sink = monitor.samples
-                current.input = input
-                current.monitor = monitor
-                // The tap supplies the original buffers for recognition. The sink
-                // also sees each hardware render cycle, before the tap batches them.
-                if let meter = sink.meter {
-                    let node = meter.makeNode()
-                    engine.attach(node)
-                    engine.connect(input, to: node, format: format)
-                }
-                input.installTap(onBus: 0, bufferSize: 1024, format: sink.meter == nil ? format : nil) { buffer, _ in
-                    sink.consume(buffer)
-                }
-                current.observer = NotificationCenter.default.addObserver(
-                    forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-                ) { [weak self] _ in
-                    // Routing the input can post a notice on either side of engine.start().
-                    // Inspect the engine only after start returns, off the notification thread.
-                    self?.queue.async { [weak self] in
-                        self?.checkInput(id)
-                    }
-                }
-                try engine.start()
-                watchProgress(id)
-                DispatchQueue.main.async { ready(sink) }
-            } catch {
-                log.error("Microphone startup failed (code \((error as NSError).code, privacy: .public))")
-                close()
-                DispatchQueue.main.async { failed() }
-            }
+    func read() -> Float { level.withLock { $0 } }
+}
+
+protocol Recording: Sendable {
+    var meter: Meter { get }
+    func start(uid: String?, failure: @escaping @Sendable (CaptureFailure) -> Void)
+    func finish() async throws -> [Float]
+    func cancel()
+}
+
+// All mutable capture state and delegate callbacks run on the same serial queue.
+// A new instance owns every hold, including its output, health timer and samples.
+final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "Dotto.capture", qos: .userInitiated)
+    let meter = Meter()
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    private var session: AVCaptureSession?
+    private var output: AVCaptureAudioDataOutput?
+    private var device: AVCaptureDevice?
+    private var samples = [Float]()
+    private var health = CaptureHealth(start: 0)
+    private var timer: DispatchSourceTimer?
+    private var failure: CaptureFailure?
+    private var ended = false
+    private var onFailure: (@Sendable (CaptureFailure) -> Void)?
+    private var firstBufferMS: Double?
+
+    func startupTime() async -> Double? {
+        await withCheckedContinuation { reply in Self.queue.async { [self] in reply.resume(returning: firstBufferMS) } }
+    }
+
+    func start(uid: String?, failure: @escaping @Sendable (CaptureFailure) -> Void) {
+        let start = CACurrentMediaTime()
+        Self.queue.async { [self] in
+            guard !ended, !cancelled.withLock({ $0 }) else { return }
+            onFailure = failure
+            health = CaptureHealth(start: start)
+            guard let selected = uid ?? Microphone.defaultUID(),
+                  let source = AVCaptureDevice(uniqueID: selected),
+                  source.uniqueID == selected, source.isConnected, source.hasMediaType(.audio)
+            else { return fail(.unavailable) }
+            device = source
+            let session = AVCaptureSession()
+            let output = AVCaptureAudioDataOutput()
+            guard let input = try? AVCaptureDeviceInput(device: source), session.canAddInput(input)
+            else { return fail(.unavailable) }
+            session.addInput(input)
+            guard session.canAddOutput(output) else { return fail(.invalidFormat) }
+            session.addOutput(output)
+            output.audioSettings = [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000.0,
+                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            self.session = session
+            self.output = output
+            samples.reserveCapacity(16000 * 20)
+            guard !cancelled.withLock({ $0 }) else { return close() }
+            output.setSampleBufferDelegate(self, queue: Self.queue)
+            session.startRunning()
+            // Check progress only while recording. Notifications alone aren't errors.
+            let timer = DispatchSource.makeTimerSource(queue: Self.queue)
+            timer.setEventHandler { [weak self] in self?.checkHealth() }
+            timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500),
+                           leeway: .milliseconds(50))
+            self.timer = timer
+            timer.resume()
         }
     }
 
-    private func checkInput(_ id: UInt64) {
-        guard let stream, stream.id == id, let input = stream.input,
-              let monitor = stream.monitor else { return }
-        guard stream.engine.isRunning else { return monitor.interrupt(.engineStopped) }
-        monitor.checkRoute(uid: InputDevice.currentUID(of: input), format: input.inputFormat(forBus: 0))
-        if self.stream?.id == id { log.notice("Audio configuration changed. Microphone route unchanged.") }
-    }
-
-    // A stopped engine or stalled tap doesn't always post a configuration notice.
-    // Only check the engine flag and buffer timestamp here. No device enumeration.
-    private func watchProgress(_ id: UInt64) {
-        let start = ProcessInfo.processInfo.systemUptime
-        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
-            guard let self, let stream = self.stream, stream.id == id,
-                  let monitor = stream.monitor else { return }
-            monitor.checkProgress(running: stream.engine.isRunning, since: start)
-            if self.stream?.id == id { self.watchProgress(id) }
+    private func checkHealth() {
+        guard let session, let device, !ended else { return }
+        switch health.check(at: CACurrentMediaTime(), connected: device.isConnected, running: session.isRunning) {
+        case .wait: break
+        case .restart:
+            health.restarted = true
+            session.startRunning()
+        case .fail(let issue): fail(issue)
         }
     }
 
-    func finish(_ id: UInt64) async throws -> [Float] {
-        let released = ProcessInfo.processInfo.systemUptime
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.asyncAfter(deadline: .now() + .milliseconds(80)) { [self] in
-                drain(id, released: released, reply: continuation)
-            }
+    func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard !ended, output === self.output, let device, device.isConnected else { return }
+        let count = CMSampleBufferGetNumSamples(buffer)
+        guard count > 0 else { return }
+        guard let format = CMSampleBufferGetFormatDescription(buffer),
+              let audio = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              audio.mFormatID == kAudioFormatLinearPCM, audio.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              audio.mSampleRate == 16000, audio.mChannelsPerFrame == 1, audio.mBytesPerFrame == 4,
+              let block = CMSampleBufferGetDataBuffer(buffer),
+              CMBlockBufferGetDataLength(block) == count * 4
+        else { return fail(.invalidFormat) }
+        let now = CACurrentMediaTime()
+        if health.last == nil {
+            firstBufferMS = (now - health.start) * 1000
+            log.notice("First audio after \(Int((now - self.health.start) * 1000)) ms")
         }
-    }
-
-    private func drain(_ id: UInt64, released: TimeInterval,
-                       reply: CheckedContinuation<[Float], Error>) {
-        guard let stream, stream.id == id, let monitor = stream.monitor else {
-            reply.resume(throwing: MicError.interrupted)
-            return
-        }
-        guard stream.engine.isRunning else {
-            monitor.interrupt(.engineStopped)
-            reply.resume(throwing: MicError.interrupted)
-            return
-        }
-        if let result = monitor.samples.takeIfFinished(released: released) {
-            // Decoding can proceed while Core Audio releases the device.
-            reply.resume(with: result)
-            close()
+        health.last = now
+        if samples.count + count > 16000 * 600 { return fail(.limit) }
+        var data: UnsafeMutablePointer<Int8>?
+        var length = 0
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &length,
+                                       totalLengthOut: nil, dataPointerOut: &data) == noErr,
+           length == count * 4, let data {
+            let floats = UnsafeRawPointer(data).assumingMemoryBound(to: Float.self)
+            meter.update(floats, count: count)
+            samples.append(contentsOf: UnsafeBufferPointer(start: floats, count: count))
         } else {
-            queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [self] in
-                drain(id, released: released, reply: reply)
+            let offset = samples.count
+            samples.append(contentsOf: repeatElement(0, count: count))
+            let status = samples.withUnsafeMutableBufferPointer { values in
+                let base = values.baseAddress! + offset
+                let result = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * 4, destination: base)
+                meter.update(base, count: count)
+                return result
             }
+            if status != noErr { fail(.invalidFormat) }
         }
     }
 
-    func cancel(_ id: UInt64) {
-        queue.async { [self] in
-            if stream?.id == id { close() }
-        }
+    private func fail(_ issue: CaptureFailure) {
+        failure = issue
+        let callback = onFailure
+        close()
+        callback?(issue)
     }
 
     private func close() {
-        guard let old = stream else { return }
-        stream = nil
-        if let observer = old.observer { NotificationCenter.default.removeObserver(observer) }
-        if let monitor = old.monitor {
-            monitor.samples.discard()
-            old.input?.removeTap(onBus: 0)
+        ended = true
+        timer?.cancel()
+        timer = nil
+        onFailure = nil
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        session?.stopRunning()
+        device = nil
+        session = nil
+        output = nil
+        samples = []
+    }
+
+    func cancel() {
+        cancelled.withLock { $0 = true }
+        Self.queue.async { [self] in close() }
+    }
+
+    func finish() async throws -> [Float] {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.queue.async { [self] in
+                if !ended && !samples.isEmpty { checkHealth() }
+                // The serial queue will close this input before starting the next.
+                // Let recognition overlap the synchronous Core Audio teardown.
+                defer { close() }
+                let result = samples
+                if let failure { continuation.resume(throwing: failure) }
+                else if result.isEmpty { continuation.resume(throwing: CaptureFailure.stalled) }
+                else { continuation.resume(returning: result) }
+            }
         }
-        old.engine.stop()
-        // Keep the stopped engine around for late Core Audio property callbacks.
-        let engine = old.engine
-        queue.asyncAfter(deadline: .now() + 3, execute: DispatchWorkItem {
-            withExtendedLifetime(engine) {}
-        })
-    }
-}
-
-/// Only the audio tap runs the converter. The lock protects the handoff of
-/// an utterance to the control queue, never Core Audio calls.
-final class Samples: @unchecked Sendable {
-    private let lock = NSLock()
-    private let converter: AVAudioConverter
-    let meter: LiveMeter?
-    private let target: AVAudioFormat
-    private var samples: [Float] = []
-    private var lastBuffer: TimeInterval = 0
-    private var peak: Float = 0
-    private var failed = false
-    private var closed = false
-
-    init(input: AVAudioFormat) throws {
-        guard input.sampleRate > 0, input.channelCount > 0,
-              let target = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
-              let converter = AVAudioConverter(from: input, to: target) else {
-            throw MicError.format
-        }
-        meter = input.commonFormat == .pcmFormatFloat32 && !input.isInterleaved
-            ? LiveMeter(sampleRate: input.sampleRate) : nil
-        self.target = target
-        self.converter = converter
-        samples.reserveCapacity(16_000 * 8)
-    }
-
-    func consume(_ input: AVAudioPCMBuffer) {
-        let time = ProcessInfo.processInfo.systemUptime
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * 16_000 / input.format.sampleRate)) + 256
-        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
-            lock.withLock { failed = true }
-            return
-        }
-        let source = BlockInput(input)
-        var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, state in source.next(state) }
-        guard status != .error, let channel = out.floatChannelData?[0] else {
-            lock.withLock { failed = true }
-            return
-        }
-        guard out.frameLength > 0 else { return }
-        let values = UnsafeBufferPointer(start: channel, count: Int(out.frameLength))
-        let level = Self.rms(values)
-        lock.withLock {
-            guard !closed, !failed else { return }
-            // Bound memory even if a keyboard release or timer is lost.
-            guard samples.count + values.count <= 16_000 * 121 else { failed = true; return }
-            samples.append(contentsOf: values)
-            peak = max(peak, level)
-            lastBuffer = time
-        }
-    }
-
-    /// The UI reads a bounded copy. A stalled or retired tap must not leave a frozen waveform.
-    func recentFrames(count: Int) -> [Float] {
-        lock.withLock {
-            guard !closed, !failed, samples.count >= count,
-                  ProcessInfo.processInfo.systemUptime - lastBuffer < 0.15 else { return [] }
-            return Array(samples.suffix(count))
-        }
-    }
-
-    func hasAudio(since time: TimeInterval) -> Bool {
-        lock.withLock { !closed && !failed && lastBuffer > time }
-    }
-
-    private static func rms<C: Collection>(_ values: C) -> Float where C.Element == Float {
-        guard !values.isEmpty else { return 0 }
-        return sqrt(values.reduce(Float.zero) { $0 + $1 * $1 } / Float(values.count))
-    }
-
-    func takeIfFinished(released: TimeInterval) -> Result<[Float], Error>? {
-        lock.withLock {
-            if failed { return .failure(MicError.conversion) }
-            guard !closed else { return .failure(MicError.interrupted) }
-            let elapsed = ProcessInfo.processInfo.systemUptime - released
-            guard EndOfSpeech.finished(elapsed: elapsed, hasNewAudio: lastBuffer >= released,
-                                       rms: Self.rms(samples.suffix(1_440)), peak: peak) else { return nil }
-            closed = true
-            defer { samples = [] }
-            guard samples.count >= 4_000 else { return .failure(MicError.tooShort) }
-            guard lastBuffer >= released else { return .failure(MicError.interrupted) }
-            return .success(samples)
-        }
-    }
-
-    func discard() {
-        lock.withLock { closed = true; samples = [] }
-    }
-}
-
-// Each conversion can ask for the same frames more than once. End this
-// buffer with noDataNow so the converter stays usable for the next tap.
-private final class BlockInput: @unchecked Sendable {
-    private var buffer: AVAudioPCMBuffer?
-    init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
-    func next(_ state: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        guard let buffer else { state.pointee = .noDataNow; return nil }
-        self.buffer = nil
-        state.pointee = .haveData
-        return buffer
     }
 }

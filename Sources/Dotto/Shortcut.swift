@@ -1,146 +1,196 @@
 import AppKit
 import Carbon.HIToolbox
+import IOKit.hidsystem
 
-/// Modifiers use a listen-only flags tap. For an F-key, register just that
-/// key with macOS instead of subscribing to every keyDown and keyUp.
+enum Shortcut: Int, CaseIterable, Sendable {
+    case rightOption = 61, leftOption = 58, rightControl = 62, leftControl = 59
+    case rightShift = 60, leftShift = 56, rightCommand = 54, leftCommand = 55
+    case fn = 63
+    case f1 = 122, f2 = 120, f3 = 99, f4 = 118
+    case f5 = 96, f6 = 97, f7 = 98, f8 = 100, f9 = 101, f10 = 109, f11 = 103, f12 = 111
+    case f13 = 105, f14 = 107, f15 = 113, f16 = 106, f17 = 64, f18 = 79, f19 = 80, f20 = 90
+
+    var name: String {
+        switch self {
+        case .fn: "Fn / Globe"
+        case .rightOption: "Right Option"
+        case .leftOption: "Left Option"
+        case .rightControl: "Right Control"
+        case .leftControl: "Left Control"
+        case .rightShift: "Right Shift"
+        case .leftShift: "Left Shift"
+        case .rightCommand: "Right Command"
+        case .leftCommand: "Left Command"
+        default: String(describing: self).uppercased()
+        }
+    }
+
+    var side: UInt64 {
+        switch self {
+        case .fn: CGEventFlags.maskSecondaryFn.rawValue
+        case .rightOption: UInt64(NX_DEVICERALTKEYMASK)
+        case .leftOption: UInt64(NX_DEVICELALTKEYMASK)
+        case .rightControl: UInt64(NX_DEVICERCTLKEYMASK)
+        case .leftControl: UInt64(NX_DEVICELCTLKEYMASK)
+        case .rightShift: UInt64(NX_DEVICERSHIFTKEYMASK)
+        case .leftShift: UInt64(NX_DEVICELSHIFTKEYMASK)
+        case .rightCommand: UInt64(NX_DEVICERCMDKEYMASK)
+        case .leftCommand: UInt64(NX_DEVICELCMDKEYMASK)
+        default: 0
+        }
+    }
+}
+
+struct KeyState {
+    enum Signal { case press, release, cancel }
+    var shortcut: Shortcut
+    private(set) var down = false
+    private var presses: UInt32 = 0
+    init(shortcut: Shortcut) { self.shortcut = shortcut }
+    private static let modifiers = Shortcut.allCases.reduce(UInt64(0)) { $0 | $1.side }
+
+    mutating func reset() -> Signal? {
+        defer { down = false }
+        return down ? .cancel : nil
+    }
+
+    mutating func handle(_ type: CGEventType, code: Int, flags: CGEventFlags, repeatKey: Bool = false, presses: UInt32 = 0) -> Signal? {
+        guard !repeatKey else { return nil }
+        let selected = shortcut.side
+        // macOS also sets SecondaryFn for some function-key events.
+        let ignored = shortcut == .fn ? UInt64(0) : CGEventFlags.maskSecondaryFn.rawValue
+        let modifiers = flags.rawValue & Self.modifiers & ~ignored
+        if code == shortcut.rawValue {
+            let pressed: Bool
+            if selected == 0 {
+                guard type == .keyDown || type == .keyUp else { return nil }
+                pressed = type == .keyDown
+            } else {
+                guard type == .flagsChanged else { return nil }
+                pressed = modifiers & selected != 0
+            }
+            if !pressed {
+                guard down else { return nil }
+                down = false
+                return selected != 0 && presses != self.presses ? .cancel : .release
+            }
+            guard !down, modifiers == selected else { return nil }
+            self.presses = presses
+            down = true
+            return .press
+        }
+        // Do not consume keystrokes. A chord is an ordinary shortcut, never dictation.
+        if down && (type == .keyDown || type == .flagsChanged) { return reset() }
+        return nil
+    }
+}
+
 @MainActor
-final class Shortcut {
-    enum Event: Equatable, Sendable { case down, up, interrupted }
-
-    private let defaults: UserDefaults
-    private(set) var key: TriggerKey
-    private(set) var held = false
-    private var generation: UInt32 = 0
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+final class Keyboard {
+    var onSignal: (KeyState.Signal) -> Void = { _ in }
+    private var state = KeyState(shortcut: .rightOption)
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    private static let signature: OSType = 0x4474746F // Dtto
-    var onEvent: ((Event) -> Void)?
-    var isActive: Bool { tap != nil || hotKey != nil }
+    private var port: CFMachPort?
+    private var source: CFRunLoopSource?
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        key = .load(from: defaults)
+    func select(_ shortcut: Shortcut) {
+        let restart = active
+        stop()
+        state = KeyState(shortcut: shortcut)
+        if restart { start() }
     }
 
-    /// Only commit a live change if the new key can be registered.
-    func select(_ candidate: TriggerKey) -> Bool {
-        guard !held else { return false }
-        guard candidate != key else { return true }
-        if isActive && (key.isFunctionKey || candidate.isFunctionKey) {
-            let previous = key
-            stop()
-            key = candidate
-            guard start() else {
-                key = previous
-                _ = start()
-                return false
-            }
-        } else {
-            // All modifier choices share the same flags-only tap.
-            generation &+= 1
-            key = candidate
-        }
-        key.save(to: defaults)
-        return true
+    var active: Bool {
+        if state.shortcut.side == 0 { return hotKey != nil && handler != nil }
+        guard let port, CFMachPortIsValid(port) else { return false }
+        return CGEvent.tapIsEnabled(tap: port)
     }
 
-    func start() -> Bool {
-        guard !isActive else { return true }
-        return key.isFunctionKey ? registerFunctionKey() : observeModifiers()
-    }
-
-    private func observeModifiers() -> Bool {
-        guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-            eventsOfInterest: CGEventMask(1) << CGEventType.flagsChanged.rawValue,
-            callback: { _, type, event, info in
-                if let info {
-                    let listener = Unmanaged<Shortcut>.fromOpaque(info).takeUnretainedValue()
-                    let code = event.getIntegerValueField(.keyboardEventKeycode)
-                    let flags = event.flags
-                    MainActor.assumeIsolated { listener.receive(type, code: code, flags: flags) }
+    @discardableResult func start() -> Bool {
+        if active { return true }
+        stop()
+        // macOS 27 can strip keyDown and keyUp from an otherwise working tap.
+        // Register just the chosen function key, or observe only modifier changes.
+        if state.shortcut.side == 0 { return registerFunctionKey() }
+        let mask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap,
+            options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
+                if let context {
+                    let keyboard = Unmanaged<Keyboard>.fromOpaque(context).takeUnretainedValue()
+                    MainActor.assumeIsolated { keyboard.receive(type, event) }
                 }
                 return Unmanaged.passUnretained(event)
-            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else { return false }
-        tap = port
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
         self.source = source
+        port = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        return true
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return active
     }
 
     private func registerFunctionKey() -> Bool {
         let target = GetApplicationEventTarget()
-        let events = [kEventHotKeyPressed, kEventHotKeyReleased].map {
-            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        var types = [UInt32(kEventHotKeyPressed), UInt32(kEventHotKeyReleased)].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: $0)
         }
-        let status = InstallEventHandler(target, { _, event, info in
-            guard let event, let info else { return OSStatus(eventNotHandledErr) }
+        let result = InstallEventHandler(target, { _, event, context in
+            guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var id = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                    EventParamType(typeEventHotKeyID), nil,
-                                    MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr
-            else { return OSStatus(eventNotHandledErr) }
-            let listener = Unmanaged<Shortcut>.fromOpaque(info).takeUnretainedValue()
+                EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
+                nil, &id) == noErr, id.signature == 0x4474746F else { return OSStatus(eventNotHandledErr) }
+            let code = Int(id.id)
             let down = GetEventKind(event) == kEventHotKeyPressed
-            return MainActor.assumeIsolated {
-                guard id.signature == Shortcut.signature, id.id == listener.generation else {
-                    return OSStatus(eventNotHandledErr)
+            let keyboard = Unmanaged<Keyboard>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                guard code == keyboard.state.shortcut.rawValue else { return }
+                if let signal = keyboard.state.handle(down ? .keyDown : .keyUp, code: code, flags: []) {
+                    keyboard.onSignal(signal)
                 }
-                listener.transition(down: down)
-                return noErr
             }
-        }, events.count, events, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        guard status == noErr else { return false }
-        let id = EventHotKeyID(signature: Self.signature, id: generation)
-        guard RegisterEventHotKey(UInt32(key.code), 0, id, target,
-                                  OptionBits(kEventHotKeyExclusive), &hotKey) == noErr else {
+            return noErr
+        }, 2, &types, Unmanaged.passUnretained(self).toOpaque(), &handler)
+        guard result == noErr else { return false }
+        let key = UInt32(state.shortcut.rawValue)
+        let id = EventHotKeyID(signature: 0x4474746F, id: key)
+        guard RegisterEventHotKey(key, 0, id, target, 0, &hotKey) == noErr else {
             stop()
             return false
         }
         return true
     }
 
-    private func receive(_ type: CGEventType, code: Int64, flags: CGEventFlags) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            held = false
-            generation &+= 1
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            send(.interrupted)
-            return
-        }
-        guard type == .flagsChanged, let down = key.modifierState(code: code, flags: flags) else { return }
-        transition(down: down)
-    }
-
-    func transition(down: Bool) {
-        guard down != held else { return }
-        held = down
-        send(down ? .down : .up)
-    }
-
-    private func send(_ event: Event) {
-        // Never do accessibility queries or audio work inside the event tap.
-        let current = generation
-        DispatchQueue.main.async { [weak self] in
-            guard let self, generation == current else { return }
-            onEvent?(event)
-        }
+    func reset() {
+        if let signal = state.reset() { onSignal(signal) }
     }
 
     func stop() {
-        generation &+= 1
-        held = false
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
+        reset()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let handler { RemoveEventHandler(handler) }
-        source = nil
-        tap = nil
         hotKey = nil
         handler = nil
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let port { CFMachPortInvalidate(port) }
+        source = nil
+        port = nil
+    }
+
+    private func receive(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            reset()
+            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            return
+        }
+        // Two counter snapshots detect chords without observing what was typed.
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        guard state.down || code == state.shortcut.rawValue else { return }
+        let presses = CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
+        if let signal = state.handle(type, code: code,
+                                     flags: event.flags, presses: presses) {
+            onSignal(signal)
+        }
     }
 }

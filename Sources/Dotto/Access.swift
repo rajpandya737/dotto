@@ -1,52 +1,60 @@
 import AppKit
-import ApplicationServices
 import AVFoundation
 
-// These are System Settings URL anchors. Their visible titles vary by macOS version.
-enum Access: String {
-    case mic = "Microphone"
-    case input = "ListenEvent"
-    case accessibility = "Accessibility"
+enum Access: Equatable {
+    case microphone, control, shortcut, ready
 
-    var settingsURL: URL? {
-        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_" + rawValue)
+    static func status(mic: AVAuthorizationStatus, trusted: Bool, canPost: Bool, listening: Bool) -> Self {
+        if mic != .authorized { return .microphone }
+        if !trusted || !canPost { return .control }
+        return listening ? .ready : .shortcut
     }
 
-    func paneTitle(on version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+    static func controlName(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        if version.majorVersion < 27 { return "Accessibility" }
+        if version.majorVersion == 27 && version.minorVersion < 3 { return "Device Control and Data Access" }
+        return "System & App Protection Override"
+    }
+
+    var title: String {
         switch self {
-        case .mic: return "Microphone"
-        case .input: return "Input Monitoring"
-        case .accessibility:
-            // Dotto uses AX to check the focused field and paste, without an assistive technology entitlement.
-            if (version.majorVersion, version.minorVersion) >= (27, 3) { return "System & App Protection Override" }
-            if version.majorVersion == 27 { return "Device Control and Data Access" }
-            return "Accessibility"
+        case .microphone: "Allow Microphone…"
+        case .control: "Allow \(Self.controlName())…"
+        case .shortcut: "Reconnect Dictation Shortcut…"
+        case .ready: ""
         }
     }
 
-    static func missing(for key: TriggerKey) -> Access? {
-        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { return .mic }
-        if !key.isFunctionKey && !CGPreflightListenEventAccess() { return .input }
-        if !AXIsProcessTrusted() || !CGPreflightPostEventAccess() { return .accessibility }
-        return nil
+    @MainActor
+    func request(completion: @escaping @MainActor () -> Void) {
+        let isMic = self == .microphone
+        if isMic && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            Task {
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+                completion()
+            }
+            return
+        }
+        if !isMic {
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        }
+        let section = isMic ? "Privacy_Microphone" : "Privacy_Accessibility"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(section)") {
+            NSWorkspace.shared.open(url)
+        }
+        completion()
     }
 
-    @MainActor func request() {
-        switch self {
-        case .mic:
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { @Sendable _ in }
-                return
-            }
-        case .input:
-            _ = CGRequestListenEventAccess()
-        case .accessibility:
-            if !AXIsProcessTrusted() {
-                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            } else {
-                _ = CGRequestPostEventAccess()
-            }
-        }
-        if let settingsURL { NSWorkspace.shared.open(settingsURL) }
+    @MainActor
+    func help() {
+        let pane = self == .microphone ? "Microphone" : Self.controlName()
+        let alert = NSAlert()
+        alert.messageText = "Check \(pane)"
+        alert.informativeText = """
+        In System Settings, open Privacy & Security, then \(pane). Enable Dotto for the apps where you dictate. Quit Dotto and reopen the installed copy.
+
+        If the switch is already on, turn it off and back on. If this started after a change of signer, remove only the old Dotto entry if the pane allows it, then add the installed copy again. Check that there is only one installed copy.
+        """
+        alert.runModal()
     }
 }

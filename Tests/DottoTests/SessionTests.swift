@@ -1,86 +1,98 @@
-import AppKit
 import AVFoundation
+import AppKit
+import OSLog
 import Testing
 @testable import Dotto
 
-struct SessionTests {
-    @Test func testOnePressOneResult() throws {
-        var state = Session()
-        #expect(state.release() == nil)
-        let idPress = state.press()
-        let id = try #require(idPress)
-        #expect(state.press() == nil)
-        #expect(state.release() == id)
-        #expect(state.release() == nil)
-        #expect(state.press() == nil)
-        #expect(state.beginDecoding(id) == true)
-        #expect(state.beginDecoding(id) == false)
-        #expect(state.press() == nil)
-        #expect(state.finish(id) == true)
-        #expect(state.finish(id) == false)
-        #expect(state.phase == .idle)
-    }
+private final class Fixture: Recording {
+    let meter = Meter()
+    let samples: [Float]
+    private let failure = OSAllocatedUnfairLock<(@Sendable (CaptureFailure) -> Void)?>(initialState: nil)
 
-    @Test func testCancelDuringEveryPhaseRejectsLateCallbacks() throws {
-        for phase in [Session.Phase.holding, .draining, .decoding] {
-            var state = Session()
-            let oldPress = state.press()
-            let old = try #require(oldPress)
-            if phase != .holding { _ = state.release() }
-            if phase == .decoding { #expect(state.beginDecoding(old) == true) }
-            #expect(state.finish(old) == true)
-            let nextPress = state.press()
-            let next = try #require(nextPress)
-            #expect(next != old)
-            #expect(state.release() == next)
-            #expect(state.beginDecoding(old) == false)
-            #expect(state.beginDecoding(next) == true)
-            #expect(state.finish(old) == false)
-            #expect(state.finish(next) == true)
+    init(_ samples: [Float]) { self.samples = samples }
+    func start(uid: String?, failure: @escaping @Sendable (CaptureFailure) -> Void) {
+        self.failure.withLock { $0 = failure }
+    }
+    func disconnect() { failure.withLock { $0 }?(.unavailable) }
+    func finish() async throws -> [Float] { samples }
+    func cancel() {}
+}
+
+private actor Field: TextDelivery {
+    var insertions = 0
+    var skipped = 0
+    func destination(pid: pid_t) -> Destination? {
+        let item = AXUIElementCreateApplication(getpid())
+        return Destination(pid: getpid(), window: item, field: item, selection: nil, role: kAXTextFieldRole, terminal: false)
+    }
+    func insert(_ text: String, at target: Destination?) -> DeliveryResult {
+        guard target != nil else {
+            skipped += 1
+            return .manual
         }
+        if !text.isEmpty { insertions += 1 }
+        return .inserted
     }
+}
 
-    @Test func testTailWaitsForNewSamplesAndStopsAtDeadline() {
-        #expect(!(EndOfSpeech.finished(elapsed: 0.05, hasNewAudio: true, rms: 0, peak: 0.5)))
-        #expect(!(EndOfSpeech.finished(elapsed: 0.1, hasNewAudio: false, rms: 0, peak: 0.5)))
-        #expect((EndOfSpeech.finished(elapsed: 0.1, hasNewAudio: true, rms: 0.001, peak: 0.5)))
-        #expect(!(EndOfSpeech.finished(elapsed: 0.1, hasNewAudio: true, rms: 0.2, peak: 0.5)))
-        #expect((EndOfSpeech.finished(elapsed: 0.4, hasNewAudio: false, rms: 0.2, peak: 0.5)))
+@Test @MainActor func staleDisconnectSleepAndRapidTap() async throws {
+    let first = Fixture([])
+    let second = Fixture([])
+    var records = [first, second]
+    let controller = Dictation(delivery: Field(), bubble: nil, recorder: { records.removeFirst() })
+    controller.press(uid: nil)
+    controller.release()
+    #expect(controller.phase == .idle)
+    controller.press(uid: nil)
+    first.disconnect()
+    try await Task.sleep(for: .milliseconds(10))
+    #expect(controller.phase == .recording)
+    second.disconnect()
+    try await Task.sleep(for: .milliseconds(10))
+    #expect(controller.phase == .idle)
+    for _ in 0..<100 {
+        records.append(Fixture([]))
+        controller.press(uid: nil)
+        controller.cancel()
+        controller.release()
+        #expect(controller.phase == .idle)
     }
+}
 
-    @Test @MainActor func testUnverifiedTargetUsesPrivateBoardWithoutPostingKeys() {
-        let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        #expect(Destination.deliver("fixture", to: nil, board: board) == .copied)
-        #expect(board.string(forType: .string) == "fixture")
-        #expect(Destination.deliver("", to: nil, board: board) == .unavailable)
-        #expect(board.string(forType: .string) == "fixture")
-    }
-
-    @Test func testConsecutiveBuffersAndChannelConversion() throws {
-        for channels: AVAudioChannelCount in [1,2] {
-            let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels))
-            let sink = try Samples(input: format)
-            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_024))
-            buffer.frameLength = 1_024
-            for c in 0..<Int(channels) {
-                for i in 0..<1_024 { buffer.floatChannelData![c][i] = sin(Float(i) * 0.07) * 0.2 }
-            }
-            for _ in 0..<48 { sink.consume(buffer) }
-            let result = try #require(sink.takeIfFinished(released: 0)).get()
-            #expect(((16_300...16_400).contains(result.count)))
-            #expect((result.suffix(800).contains { abs($0) > 0.01 }))
-            sink.consume(buffer)
-            #expect(throws: (any Error).self) { try sink.takeIfFinished(released: 0)?.get() }
+@Test(.enabled(if: ProcessInfo.processInfo.environment["DOTTO_TEST_WAV"] != nil))
+@MainActor func consecutiveHolds() async throws {
+    let environment = ProcessInfo.processInfo.environment
+    let wav = try #require(environment["DOTTO_TEST_WAV"])
+    let file = try AVAudioFile(forReading: URL(filePath: wav))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+    try file.read(into: buffer)
+    let data = try #require(buffer.floatChannelData)
+    let samples = Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
+    let field = Field()
+    var clicks: UInt32 = 0
+    let controller = Dictation(delivery: field, bubble: nil, clickCount: { clicks }, recorder: { Fixture(samples) })
+    try await controller.speech.prepare()
+    let runs = Int(environment["DOTTO_RUNS"] ?? "") ?? 100
+    for index in 0..<(runs + 2) {
+        controller.press(uid: nil)
+        #expect(controller.phase == .recording)
+        try await Task.sleep(for: .milliseconds(145))
+        controller.release()
+        controller.release()
+        if index == runs { controller.changedFocus(to: nil) }
+        if index == runs + 1 { clicks += 1 }
+        let timeout = ContinuousClock.now.advanced(by: .seconds(10))
+        while controller.phase != .idle && ContinuousClock.now < timeout {
+            try await Task.sleep(for: .milliseconds(10))
         }
+        try #require(controller.phase == .idle)
     }
-
-    @Test func testShortOrDiscardedCaptureCannotBeDelivered() throws {
-        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
-        let sink = try Samples(input: format)
-        let result = try #require(sink.takeIfFinished(released: 0))
-        #expect(throws: (any Error).self) { try result.get() }
-        sink.discard()
-        #expect(throws: (any Error).self) { try sink.takeIfFinished(released: 0)?.get() }
-    }
+    let inserted = await field.insertions
+    let skipped = await field.skipped
+    #expect(inserted == runs)
+    #expect(skipped == 2)
+    #expect(controller.pending != nil)
+    controller.clearPending()
+    #expect(controller.pending == nil)
+    print("Lifecycle completions=\(inserted + skipped) inserted=\(inserted) focusFallback=\(skipped)")
 }

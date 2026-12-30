@@ -17,8 +17,12 @@ cp -R .build/checkouts/FluidAudio/ThirdPartyLicenses "$app/Contents/Resources/"
 swift Packaging/Icon.swift "$stage/Dotto.iconset"
 iconutil -c icns "$stage/Dotto.iconset" -o "$app/Contents/Resources/Dotto.icns"
 plutil -lint "$app/Contents/Info.plist" Packaging/entitlements.plist >&2
-# Only use a Keychain identity the person running the build explicitly selected.
-identity="${DOTTO_SIGNING_IDENTITY:--}"
-codesign --force --sign "$identity" --options runtime --entitlements Packaging/entitlements.plist "$app" >&2
-codesign --verify --deep --strict --verbose=2 "$app" >&2
+[[ $(lipo -archs "$bin") == arm64 ]] || exit 1
+identity=${DOTTO_SIGNING_IDENTITY:-$(Packaging/local-identity.sh)}
+[[ -n $identity && $identity != '-' ]] || { echo 'A reusable signing identity is required.' >&2; exit 1; }
+args=()
+if [[ -n ${DOTTO_KEYCHAIN:-} ]]; then args=(--keychain "$DOTTO_KEYCHAIN"); fi
+if [[ -n ${DOTTO_NOTARY_PROFILE:-} ]]; then args+=(--timestamp); else args+=(--timestamp=none); fi
+codesign --force --sign "$identity" "${args[@]}" --options runtime --entitlements Packaging/entitlements.plist "$app" >&2
+codesign --verify --strict --verbose=2 "$app" >&2
 print -r -- "$app"
