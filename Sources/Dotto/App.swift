@@ -119,6 +119,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log.notice("Permissions mic=\(mic == .authorized) AX=\(trusted) post=\(canPost) tap=\(self.keyboard.active)")
         }
         access = verified
+        EchoCancellation.shared.configure(enabled: access == .ready && !sleeping, selected: input)
         updateIcon()
     }
 
@@ -138,6 +139,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func sleep() {
         sleeping = true
         keyboard.stop()
+        EchoCancellation.shared.configure(enabled: false, selected: nil)
         dictation.cancel()
         dictation.clearPending()
     }
@@ -252,6 +254,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectInput(_ sender: NSMenuItem) {
         input = sender.representedObject as? String
+        EchoCancellation.shared.configure(enabled: access == .ready && !sleeping, selected: input)
         if let input {
             UserDefaults.standard.set(["uid": input, "name": sender.title], forKey: "inputDevice")
         } else {

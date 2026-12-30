@@ -19,8 +19,8 @@ struct Microphone: Sendable, Equatable {
     }
 
     // Snapshot the system input once per hold. No HAL properties are ever written.
-    static func defaultUID() -> String? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+    static func defaultUID(_ selector: AudioObjectPropertySelector = kAudioHardwarePropertyDefaultInputDevice) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var device = AudioDeviceID(0)
         var size = UInt32(MemoryLayout.size(ofValue: device))
@@ -74,7 +74,7 @@ final class Meter: Sendable {
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(count))
         let value = min(1, max(0, (20 * log10f(max(rms, 0.00001)) + 57) / 45))
-        level.withLock { $0 = max(value, $0 * 0.82) }
+        _ = level.withLockIfAvailable { $0 = max(value, $0 * 0.82) }
     }
 
     func read() -> Float { level.withLock { $0 } }
@@ -87,13 +87,15 @@ protocol Recording: Sendable {
     func cancel()
 }
 
-// All mutable capture state and delegate callbacks run on the same serial queue.
-// A new instance owns every hold, including its output, health timer and samples.
+// One serial queue owns capture control, the echo engine slot and AVCapture
+// callbacks. Each hold owns its own samples, meter and health timer.
 final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private static let queue = DispatchQueue(label: "Dotto.capture", qos: .userInitiated)
+    static let maximumFrames = 16_000 * 600
+    static let queue = DispatchQueue(label: "Dotto.capture", qos: .userInitiated)
     let meter = Meter()
     private let cancelled = OSAllocatedUnfairLock(initialState: false)
     private var session: AVCaptureSession?
+    private var echo: EchoEngine?
     private var output: AVCaptureAudioDataOutput?
     private var device: AVCaptureDevice?
     private var samples = [Float]()
@@ -114,42 +116,77 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
             guard !ended, !cancelled.withLock({ $0 }) else { return }
             onFailure = failure
             health = CaptureHealth(start: start)
-            guard let selected = uid ?? Microphone.defaultUID(),
-                  let source = AVCaptureDevice(uniqueID: selected),
-                  source.uniqueID == selected, source.isConnected, source.hasMediaType(.audio)
-            else { return fail(.unavailable) }
+            guard let selected = uid ?? Microphone.defaultUID() else { return fail(.unavailable) }
+            if let engine = EchoCancellation.shared.take(for: selected) {
+                do {
+                    try engine.start(meter: meter)
+                    echo = engine
+                    guard !cancelled.withLock({ $0 }) else { close(); return }
+                    guard EchoCancellation.shared.valid(engine) else { return fail(.interrupted) }
+                    log.notice("Using built-in echo cancellation")
+                    return monitor()
+                } catch {
+                    _ = engine.pause()
+                    EchoCancellation.shared.release(engine, reusable: false)
+                    log.error("Echo cancellation unavailable. Starting the selected microphone directly.")
+                }
+            }
+            guard !cancelled.withLock({ $0 }) else { close(); return }
+            guard let source = AVCaptureDevice(uniqueID: selected), source.uniqueID == selected,
+                  source.isConnected, source.hasMediaType(.audio) else { return fail(.unavailable) }
             device = source
-            let session = AVCaptureSession()
-            let output = AVCaptureAudioDataOutput()
-            guard let input = try? AVCaptureDeviceInput(device: source), session.canAddInput(input)
-            else { return fail(.unavailable) }
-            session.addInput(input)
-            guard session.canAddOutput(output) else { return fail(.invalidFormat) }
-            session.addOutput(output)
-            output.audioSettings = [
-                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000.0,
-                AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false
-            ]
-            self.session = session
-            self.output = output
-            samples.reserveCapacity(16000 * 20)
-            guard !cancelled.withLock({ $0 }) else { return close() }
-            output.setSampleBufferDelegate(self, queue: Self.queue)
-            session.startRunning()
-            // Check progress only while recording. Notifications alone aren't errors.
-            let timer = DispatchSource.makeTimerSource(queue: Self.queue)
-            timer.setEventHandler { [weak self] in self?.checkHealth() }
-            timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500),
-                           leeway: .milliseconds(50))
-            self.timer = timer
-            timer.resume()
+            startSession(source)
         }
     }
 
+    private func startSession(_ source: AVCaptureDevice) {
+        let session = AVCaptureSession()
+        let output = AVCaptureAudioDataOutput()
+        guard let input = try? AVCaptureDeviceInput(device: source), session.canAddInput(input)
+        else { return fail(.unavailable) }
+        session.addInput(input)
+        guard session.canAddOutput(output) else { return fail(.invalidFormat) }
+        session.addOutput(output)
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000.0,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        self.session = session
+        self.output = output
+        samples.reserveCapacity(16000 * 20)
+        guard !cancelled.withLock({ $0 }) else { close(); return }
+        output.setSampleBufferDelegate(self, queue: Self.queue)
+        session.startRunning()
+        monitor()
+    }
+
+    private func monitor() {
+        // Check progress only while recording. Notifications alone aren't errors.
+        let timer = DispatchSource.makeTimerSource(queue: Self.queue)
+        timer.setEventHandler { [weak self] in self?.checkHealth() }
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500),
+                       leeway: .milliseconds(50))
+        self.timer = timer
+        timer.resume()
+    }
+
     private func checkHealth() {
-        guard let session, let device, !ended else { return }
+        guard !ended else { return }
+        if let echo {
+            guard EchoCancellation.shared.valid(echo), let status = echo.status else { return fail(.interrupted) }
+            if let issue = status.failure { return fail(issue) }
+            if let first = status.first, health.last == nil { firstAudio(at: first) }
+            health.last = status.last
+            switch health.check(at: CACurrentMediaTime(), connected: true, running: echo.running) {
+            case .wait: break
+            case .restart: fail(.interrupted)
+            case .fail(let issue): fail(issue)
+            }
+            return
+        }
+        guard let session, let device else { return }
         switch health.check(at: CACurrentMediaTime(), connected: device.isConnected, running: session.isRunning) {
         case .wait: break
         case .restart:
@@ -157,6 +194,11 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
             session.startRunning()
         case .fail(let issue): fail(issue)
         }
+    }
+
+    private func firstAudio(at now: Double) {
+        firstBufferMS = (now - health.start) * 1000
+        log.notice("First audio after \(Int((now - self.health.start) * 1000)) ms")
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer,
@@ -172,12 +214,9 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
               CMBlockBufferGetDataLength(block) == count * 4
         else { return fail(.invalidFormat) }
         let now = CACurrentMediaTime()
-        if health.last == nil {
-            firstBufferMS = (now - health.start) * 1000
-            log.notice("First audio after \(Int((now - self.health.start) * 1000)) ms")
-        }
+        if health.last == nil { firstAudio(at: now) }
         health.last = now
-        if samples.count + count > 16000 * 600 { return fail(.limit) }
+        if samples.count + count > Self.maximumFrames { return fail(.limit) }
         var data: UnsafeMutablePointer<Int8>?
         var length = 0
         if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &length,
@@ -206,17 +245,25 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
         callback?(issue)
     }
 
-    private func close() {
+    @discardableResult
+    private func close() -> EchoBuffer? {
         ended = true
         timer?.cancel()
         timer = nil
         onFailure = nil
         output?.setSampleBufferDelegate(nil, queue: nil)
         session?.stopRunning()
+        let captured = echo?.pause()
+        if let echo {
+            if !EchoCancellation.shared.valid(echo), failure == nil { failure = .interrupted }
+            self.echo = nil
+            EchoCancellation.shared.release(echo, reusable: failure == nil)
+        }
         device = nil
         session = nil
         output = nil
         samples = []
+        return captured
     }
 
     func cancel() {
@@ -227,7 +274,14 @@ final class Capture: NSObject, Recording, AVCaptureAudioDataOutputSampleBufferDe
     func finish() async throws -> [Float] {
         try await withCheckedThrowingContinuation { continuation in
             Self.queue.async { [self] in
-                if !ended && !samples.isEmpty { checkHealth() }
+                if !ended && (echo != nil || !samples.isEmpty) { checkHealth() }
+                if echo != nil {
+                    let captured = close()
+                    if let failure { continuation.resume(throwing: failure) }
+                    else if let captured { continuation.resume(with: Result { try captured.result() }) }
+                    else { continuation.resume(throwing: CaptureFailure.stalled) }
+                    return
+                }
                 // The serial queue will close this input before starting the next.
                 // Let recognition overlap the synchronous Core Audio teardown.
                 defer { close() }
