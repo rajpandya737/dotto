@@ -1,37 +1,53 @@
-# Dotto
+<p align="center"><img src="Docs/dotto.png" width="88" alt=""></p>
+<h1 align="center">Dotto</h1>
+<p align="center">Hold a key and speak. Let go and Dotto types what you said.<br>Your voice stays on your Mac.</p>
 
-Hold **Right Option** in a text field. Speak when the dot turns red. Release the key to insert the text. A gray dot means the microphone is still starting. AirPods can take longer to connect.
+<p align="center">
+  <strong><a href="https://github.com/rajpandya737/dotto/archive/refs/heads/main.zip">Download Dotto for Mac (ZIP)</a></strong>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/rajpandya737/dotto/raw/refs/heads/main/Docs/Dotto.mp4">Setup video with sound (24 seconds)</a>
+</p>
 
-![Dotto starting the mic, recording and transcribing](Docs/indicator.png)
+<p align="center"><a href="https://github.com/rajpandya737/dotto/raw/refs/heads/main/Docs/Dotto.mp4"><img src="Docs/demo.gif" width="640" alt="Dotto pastes a sentence into a message when you release the right Option key. Click for the full setup video."></a></p>
 
-Dotto runs in the menu bar on Apple silicon Macs with macOS 14 or later. The shortcut and input menus are its only settings. Choose System Default to follow macOS at the start of each hold. Selecting a specific microphone affects only Dotto. If that mic disconnects, reconnect it or choose another input.
+## Install Dotto
 
-## Install from source
+You need a Mac with an Apple chip (M1 or newer), macOS 14 or later, and internet access for setup.
 
-1. Install Apple's command line tools with Swift 6.2 or later. Open **Install.command** in this folder.
-2. If Keychain asks, allow **codesign** to use **Dotto Local Signing**. The installer creates this signing key on your Mac. Keep it for updates.
-3. Allow Microphone and Accessibility when macOS asks. macOS 27.0 through 27.2 calls Accessibility **Device Control and Data Access**. On macOS 27.3, look for **System & App Protection Override** and allow the apps where you dictate. The menu shows which access is missing.
-4. Wait for the waveform icon. Dotto checks a local copy of Parakeet or downloads about 483 MB of model files on first use. Speech recognition works offline once setup finishes.
+1. In **Downloads**, open the **dotto-main** folder. If you see **dotto-main.zip** instead, double-click it first.
+2. Double-click **Install.command**. Leave Terminal open while your Mac builds Dotto. When it’s ready, Dotto opens in the menu bar at the top of the screen.
+3. Allow **Microphone** so Dotto can hear you and **Accessibility** so it can type for you. If your Mac uses a different name, click Dotto’s menu bar icon to see which setting to open.
+4. Wait for the waveform icon. Dotto downloads about 483 MB of speech files once, then works offline.
 
-The app lives in `~/Applications/Dotto.app`. To update, quit Dotto, get the new source and open **Install.command** again. Updates check the signing requirements before swapping the two bundles. An old ad hoc build may need one new approval. No installer edits system trust settings or resets permissions.
+## Try it in Notes
 
-For F1 through F12, your keyboard may require holding Fn to send a function key. Choose a key that macOS and your other apps leave available.
+Click in a note. Hold the **Option ⌥** key to the **right** of the space bar. When the dot turns red, say “Let’s grab coffee by the river tomorrow.” Let go to paste the sentence.
 
-## If something goes wrong
+<details>
+<summary>Mac asking about Command Line Tools, Keychain, or a blocked installer?</summary>
 
-- **The permission switch is on but Dotto still asks.** Quit Dotto. In System Settings, open Privacy & Security, then the pane named in Dotto's menu. If you just changed signing identities, remove only the stale Dotto entry where macOS offers that option. Add the installed copy in your Applications folder, enable it and reopen Dotto. Input Monitoring is unnecessary.
-- **No text appeared.** Open the Dotto menu. If it offers **Copy Dictation**, copy the text within one minute, before your next hold. Check the destination before pasting. Dotto will never automatically try the same paste twice.
-- **A word was cut off.** Wait for the red dot before speaking. The microphone is off between holds. Dotto keeps a 115 ms tail after release. A single hold has a ten-minute safety limit.
-- **Model setup failed.** Check free space and the network, then choose **Retry Model Setup**. Dotto reuses valid files and replaces damaged files only after checking their hashes.
+The installer builds Dotto on your Mac using Apple’s Command Line Tools (Swift 6.2 or newer).
 
-## Privacy and insertion
+- **Command Line Tools** · Click **Install**. When it finishes, double-click **Install.command** again.
+- **Keychain** · Allow **codesign** to use **Dotto Local Signing**, the key the installer creates for Dotto and its updates.
+- **Blocked installer** · If you trust this download, follow [Apple’s steps to open a blocked app](https://support.apple.com/en-us/102445).
 
-Audio stays in memory. Dotto does not write recordings, keep a transcript history or send speech to a server. The only network work in the app is fetching missing model files from the pinned Hugging Face repository. Diagnostics contain timing, permission status and completion events.
+</details>
 
-Dotto checks the original process, window, focused field and available selection range. It refuses secure fields and unverified destinations. In Codex, browsers, terminals and other custom editors, Dotto sends a single Command-V to the original process after rechecking focus. In TextEdit, Notes, Mail and Xcode, it can replace the selection directly. Dotto checks whether the caret advanced by the expected amount. If it cannot confirm the change, the menu offers Copy Dictation. Check the field before using it, since some editors paste correctly without reporting cursor movement.
+<details>
+<summary>Nothing appeared when you let go?</summary>
 
-Direct insertion leaves the clipboard alone. For Command-V, Dotto restores small readable clipboards when no later copy has occurred. If macOS would ask for clipboard access, or the clipboard cannot be saved safely, the dictation replaces the clipboard contents. In that case you can also use Command-V to paste it manually. Clipboard managers may retain it. Dotto never requests permission to read your clipboard.
+Click Dotto in the menu bar. If you see **Copy Dictation**, choose it within a minute, before recording again. Press **Command-V** to paste.
 
-## Engineering
+Use **Input Device** in the same menu to check your microphone. If Dotto still asks for permission, choose **Permission Help**.
 
-[Design and verification notes](Docs/Engineering.md) cover the capture pipeline, tests, measurements, signing and public releases.
+</details>
+
+<details>
+<summary>What does Dotto save?</summary>
+
+Dotto keeps no recordings or transcript history. In some apps, Dotto uses the clipboard to paste. Your words may replace what you copied, and clipboard managers may keep a copy.
+
+</details>
+
+[Developer notes](Docs/Engineering.md)
