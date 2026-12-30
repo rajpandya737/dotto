@@ -3,7 +3,8 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 // Neither a successful AX setter nor posting a key event is a delivery receipt.
-enum DeliveryResult: Equatable { case changed, unconfirmed, manual }
+// awaitingFocus permits a later attempt because nothing has been sent yet.
+enum DeliveryResult: Equatable { case changed, unconfirmed, manual, awaitingFocus }
 
 // AX references are created and read only by the delivery actor.
 struct Destination: @unchecked Sendable {
@@ -14,20 +15,30 @@ struct Destination: @unchecked Sendable {
     let role: String
     let terminal: Bool
     var bundleID: String? = nil
+    var characterCount: Int? = nil
+    var document: Int? = nil
 
     func sameField(as other: Destination) -> Bool {
-        pid == other.pid && CFEqual(window, other.window) && CFEqual(field, other.field) && role == other.role
+        pid == other.pid && bundleID == other.bundleID && CFEqual(window, other.window)
+            && CFEqual(field, other.field) && role == other.role && document == other.document
     }
 
     func matches(_ other: Destination) -> Bool {
-        sameField(as: other) && selection?.location == other.selection?.location
+        sameField(as: other) && characterCount == other.characterCount
+            && selection?.location == other.selection?.location
             && selection?.length == other.selection?.length
+    }
+
+    var canResume: Bool {
+        guard !terminal, let selection, selection.location >= 0, selection.length >= 0 else { return false }
+        guard let characterCount else { return true }
+        return selection.location <= characterCount && selection.length <= characterCount - selection.location
     }
 
     // Custom editors, including the Codex composer, can accept AXSelectedText
     // writes without editing the document. Let those apps handle Paste themselves.
     var useDirectEdit: Bool {
-        guard !terminal, selection != nil, let bundleID else { return false }
+        guard canResume, let bundleID else { return false }
         return ["com.apple.TextEdit", "com.apple.Notes", "com.apple.mail",
                 "com.apple.dt.Xcode"].contains(bundleID)
     }
@@ -64,7 +75,14 @@ actor Delivery: TextDelivery {
         AXUIElementSetMessagingTimeout(root, 0.15)
         guard let window = element(root, kAXFocusedWindowAttribute),
               let field = element(root, kAXFocusedUIElementAttribute) else { return nil }
+        let target = inspect(app: app, window: window, field: field)
+        return app.isActive ? target : nil
+    }
+
+    private func inspect(app: NSRunningApplication, window: AXUIElement, field: AXUIElement) -> Destination? {
+        let pid = app.processIdentifier
         AXUIElementSetMessagingTimeout(field, 0.15)
+        AXUIElementSetMessagingTimeout(window, 0.15)
         var owner: pid_t = 0
         guard AXUIElementGetPid(field, &owner) == .success, owner == pid,
               let role = attribute(field, kAXRoleAttribute) as? String,
@@ -79,9 +97,43 @@ actor Delivery: TextDelivery {
         }
         guard [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role)
                 || selection != nil || (terminal && role == kAXGroupRole) else { return nil }
-        guard app.isActive else { return nil }
+        // Compare document identity without retaining a path, URL or any field contents.
+        let document = (attribute(window, kAXDocumentAttribute) as? String)?.hashValue
+        let count = attribute(field, kAXNumberOfCharactersAttribute) as? Int
         return Destination(pid: pid, window: window, field: field, selection: selection, role: role,
-                           terminal: terminal, bundleID: app.bundleIdentifier)
+                           terminal: terminal, bundleID: app.bundleIdentifier,
+                           characterCount: count, document: document)
+    }
+
+    // Resolve the retained element itself. Never search another window for a
+    // similar-looking replacement or move focus to make an edit possible.
+    private func original(_ target: Destination) -> Destination? {
+        guard !Task.isCancelled, AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated,
+              let window = element(target.field, kAXWindowAttribute), CFEqual(window, target.window)
+        else { return nil }
+        return inspect(app: app, window: window, field: target.field)
+    }
+
+    private func away(_ target: Destination) -> DeliveryResult {
+        guard !Task.isCancelled, target.canResume, AXIsProcessTrusted(),
+              let app = NSRunningApplication(processIdentifier: target.pid),
+              !app.isTerminated, app.bundleIdentifier == target.bundleID else { return .manual }
+        return .awaitingFocus
+    }
+
+    private func leftWindow(_ target: Destination) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return false }
+        if !app.isActive { return true }
+        let root = AXUIElementCreateApplication(target.pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        guard let window = element(root, kAXFocusedWindowAttribute) else { return false }
+        return !CFEqual(window, target.window)
+    }
+
+    private static var modifiersReleased: Bool {
+        CGEventSource.flagsState(.combinedSessionState)
+            .intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
     }
 
     // Observe only caret metadata. Never read the document or retry an ambiguous edit.
@@ -89,26 +141,38 @@ actor Delivery: TextDelivery {
         guard target.selection != nil else { return .unconfirmed }
         for delay in [25, 75, 125] {
             try? await Task.sleep(for: .milliseconds(delay))
-            guard let next = destination(pid: target.pid), target.sameField(as: next) else { break }
+            guard let next = original(target) ?? destination(pid: target.pid),
+                  target.sameField(as: next) else { break }
             if target.observedEdit(next, utf16Count: count) { return .changed }
         }
         return .unconfirmed
     }
 
     func insert(_ text: String, at target: Destination?) async -> DeliveryResult {
-        guard let target, !text.isEmpty, let current = destination(pid: target.pid),
-              target.matches(current) else { return .manual }
+        guard let target, !text.isEmpty, !Task.isCancelled else { return .manual }
+        let current = destination(pid: target.pid)
+        let focused = current.map(target.matches) == true
+        if let current, target.sameField(as: current), !focused { return .manual }
+        // A different field in the same window may mean a new tab, document
+        // or chat. Do not edit it or a hidden control behind it.
+        if !focused && (!target.useDirectEdit || !leftWindow(target)) { return away(target) }
         var writable = DarwinBoolean(false)
         let key = kAXSelectedTextAttribute as CFString
         if target.useDirectEdit, AXUIElementIsAttributeSettable(target.field, key, &writable) == .success,
            writable.boolValue {
+            if !focused {
+                guard target.characterCount != nil, let pinned = original(target) else { return away(target) }
+                guard target.matches(pinned) else { return .manual }
+            }
             guard !Task.isCancelled else { return .manual }
             switch AXUIElementSetAttributeValue(target.field, key, text as CFString) {
             case .success: return await checkEdit(at: target, count: text.utf16.count)
             case .attributeUnsupported, .notImplemented: break
-            default: return .manual
+            default: return .unconfirmed
             }
         }
+        guard focused else { return away(target) }
+        guard Self.modifiersReleased else { return away(target) }
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
               !text.contains(where: { $0.isNewline && target.terminal }),
               let source = CGEventSource(stateID: .privateState),
@@ -118,17 +182,23 @@ actor Delivery: TextDelivery {
         down.flags = .maskCommand
         up.flags = .maskCommand
         let snapshot = await Clipboard.snapshot()
-        guard let now = destination(pid: target.pid), target.matches(now), !Task.isCancelled,
-              let change = await Clipboard.place(text, expected: snapshot.change, pid: target.pid)
-        else { return .manual }
-        // Check again after taking pasteboard ownership. Never broadcast Command-V.
-        guard let last = destination(pid: target.pid), target.matches(last),
-              await Clipboard.unchanged(change), !Task.isCancelled,
-              CGEventSource.flagsState(.combinedSessionState)
-                .intersection([.maskAlternate, .maskCommand, .maskControl, .maskShift]).isEmpty
+        guard let now = destination(pid: target.pid), target.matches(now) else { return away(target) }
+        guard !Task.isCancelled, let change = await Clipboard.place(text, expected: snapshot.change, pid: target.pid)
         else {
+            return NSRunningApplication(processIdentifier: target.pid)?.isActive == false ? away(target) : .manual
+        }
+        // Check again after taking pasteboard ownership. Never broadcast Command-V.
+        guard let last = destination(pid: target.pid), target.matches(last) else {
+            await Clipboard.restore(snapshot, ifUnchanged: change)
+            return away(target)
+        }
+        guard await Clipboard.unchanged(change), !Task.isCancelled else {
             await Clipboard.restore(snapshot, ifUnchanged: change)
             return .manual
+        }
+        guard NSRunningApplication(processIdentifier: target.pid)?.isActive == true, Self.modifiersReleased else {
+            await Clipboard.restore(snapshot, ifUnchanged: change)
+            return away(target)
         }
         down.postToPid(target.pid)
         up.postToPid(target.pid)
@@ -189,5 +259,41 @@ enum Clipboard {
         }
         board.clearContents()
         if !items.isEmpty { board.writeObjects(items) }
+    }
+}
+
+// App activation alone does not catch a move between windows of one process.
+// Register only while an unattempted paste is waiting, never for other apps.
+@MainActor
+final class ReturnToField {
+    let target: Destination
+    private var observer: AXObserver?
+    private let onChange: () -> Void
+
+    init(_ target: Destination, onChange: @escaping () -> Void) {
+        self.target = target
+        self.onChange = onChange
+        var created: AXObserver?
+        let status = AXObserverCreate(target.pid, { _, _, _, context in
+            guard let context else { return }
+            MainActor.assumeIsolated {
+                Unmanaged<ReturnToField>.fromOpaque(context).takeUnretainedValue().onChange()
+            }
+        }, &created)
+        guard status == .success, let created else { return }
+        let root = AXUIElementCreateApplication(target.pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        for name in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
+            AXObserverAddNotification(created, root, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+        }
+        observer = created
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+    }
+
+    func stop() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        observer = nil
     }
 }

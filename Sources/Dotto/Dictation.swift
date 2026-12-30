@@ -44,6 +44,8 @@ final class Dictation {
     var notify: (String?) -> Void = { _ in }
     private(set) var pending: String?
     private var expiry: Task<Void, Never>?
+    private var waiting: ReturnToField?
+    private var resume: Task<Void, Never>?
 
     func press(uid: String?) {
         guard current == nil else { return }
@@ -65,6 +67,9 @@ final class Dictation {
         guard let hold = current, hold.phase == .recording, hold.work == nil else { return }
         guard hold.start.duration(to: .now) >= .milliseconds(140) else { return cancel() }
         let released = CACurrentMediaTime()
+        // Only changes before key-up invalidate the intent. A switch during
+        // the microphone tail or recognition must not erase the original field.
+        let keepTarget = !hold.focusChanged && clickCount() == hold.clicks
         hold.work = Task { [weak self, weak hold] in
             guard let self, let hold else { return }
             do {
@@ -82,27 +87,19 @@ final class Dictation {
                 let destination = await hold.destination.value
                 guard current === hold else { return }
                 hold.phase = .pasting
-                let clicked = clickCount() != hold.clicks
-                let result = await delivery.insert(text, at: hold.focusChanged || clicked ? nil : destination)
+                let target = keepTarget ? destination : nil
+                let result = await delivery.insert(text, at: target)
                 guard current === hold else { return }
                 log.info("Release to delivery \(Int((CACurrentMediaTime() - released) * 1000)) ms")
                 switch result {
                 case .changed:
                     log.notice("Observed expected caret movement in original field")
                     end(hold)
-                case .manual, .unconfirmed:
-                    // CGEvent posting has no receipt. Keep one short-lived manual
-                    // recovery action and never retry the paste automatically.
+                case .awaitingFocus, .manual, .unconfirmed:
                     log.notice("Copy available. Edit unconfirmed=\(result == .unconfirmed)")
-                    pending = text
-                    expiry = Task { [weak self] in
-                        do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                        self?.clearPending()
-                        self?.notify(nil)
-                    }
-                    end(hold, message: result == .manual
-                        ? "Couldn’t paste here. Choose Copy Dictation."
-                        : "Check the field. If text is missing, choose Copy Dictation.")
+                    let retry = result == .awaitingFocus ? target : nil
+                    remember(text, target: retry)
+                    end(hold, message: Self.message(for: result))
                 }
             } catch let issue as CaptureFailure {
                 end(hold, message: issue.message)
@@ -113,9 +110,77 @@ final class Dictation {
     }
 
     func changedFocus(to pid: pid_t?) {
-        guard let current, pid != current.pid else { return }
+        if let pid, waiting?.target.pid == pid { checkReturn() }
+        guard let current, current.work == nil, pid != current.pid else { return }
         current.focusChanged = true
-        if current.phase == .pasting { current.work?.cancel() }
+    }
+
+    private static func message(for result: DeliveryResult) -> String? {
+        switch result {
+        case .changed: nil
+        case .awaitingFocus: "Return to the original field within a minute to paste."
+        case .manual: "Couldn’t paste here. Choose Copy Dictation."
+        case .unconfirmed: "Check the field. If text is missing, choose Copy Dictation."
+        }
+    }
+
+    private func remember(_ text: String, target: Destination?) {
+        clearPending()
+        pending = text
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            self?.clearPending()
+            self?.notify(nil)
+        }
+        guard let target, target.canResume else { return }
+        waiting = ReturnToField(target) { [weak self] in self?.checkReturn() }
+        // Cover a return between the failed focus check and registration.
+        checkReturn()
+    }
+
+    private func checkReturn() {
+        guard let waiting, let text = pending, resume == nil else { return }
+        resume = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.waiting === waiting { self.resume = nil } }
+            // Window activation can precede the field regaining focus. Let
+            // the app settle and let the user release Command after Cmd-Tab.
+            for delay in [90, 160, 300, 500] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard self.waiting === waiting, !Task.isCancelled else { return }
+                guard let field = await delivery.destination(pid: waiting.target.pid),
+                      waiting.target.sameField(as: field) else { continue }
+                guard self.waiting === waiting, !Task.isCancelled else { return }
+                // Never retry a posted key or an acknowledged AX edit.
+                let result = waiting.target.matches(field)
+                    ? await delivery.insert(text, at: waiting.target) : .manual
+                guard self.waiting === waiting, !Task.isCancelled else { return }
+                if result == .awaitingFocus { continue }
+                stopWaiting()
+                if result == .changed { clearPending() }
+                notify(Self.message(for: result))
+                return
+            }
+        }
+    }
+
+    private func stopWaiting() {
+        waiting?.stop()
+        waiting = nil
+        resume?.cancel()
+        resume = nil
+    }
+
+    func copyPending(to board: NSPasteboard = .general) {
+        guard let pending else { return }
+        stopWaiting()
+        board.clearContents()
+        if board.setString(pending, forType: .string) {
+            clearPending()
+            notify(nil)
+        } else {
+            notify("Couldn’t copy. Try Copy Dictation again.")
+        }
     }
 
     func cancel(_ message: String? = nil) {
@@ -135,6 +200,7 @@ final class Dictation {
     }
 
     func clearPending() {
+        stopWaiting()
         expiry?.cancel()
         expiry = nil
         pending = nil

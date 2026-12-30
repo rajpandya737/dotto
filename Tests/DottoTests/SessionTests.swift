@@ -81,15 +81,19 @@ private actor Field: TextDelivery {
     let controller = Dictation(delivery: field, bubble: nil, clickCount: { clicks }, recorder: { Fixture(samples) })
     try await controller.speech.prepare()
     let runs = Int(environment["DOTTO_RUNS"] ?? "") ?? 100
-    for index in 0..<(runs + 3) {
-        if index == runs + 2 { await field.ignoreNextEdit() }
+    for index in 0..<(runs + 5) {
+        if index == runs + 4 { await field.ignoreNextEdit() }
         controller.press(uid: nil)
         #expect(controller.phase == .recording)
         try await Task.sleep(for: .milliseconds(145))
-        controller.release()
-        controller.release()
+        // While recording, navigation still invalidates the target.
         if index == runs { controller.changedFocus(to: nil) }
         if index == runs + 1 { clicks += 1 }
+        controller.release()
+        controller.release()
+        // After release, delivery must receive the original target.
+        if index == runs + 2 { controller.changedFocus(to: nil) }
+        if index == runs + 3 { clicks += 1 }
         let timeout = ContinuousClock.now.advanced(by: .seconds(10))
         while controller.phase != .idle && ContinuousClock.now < timeout {
             try await Task.sleep(for: .milliseconds(10))
@@ -98,11 +102,111 @@ private actor Field: TextDelivery {
     }
     let inserted = await field.insertions
     let skipped = await field.skipped
-    #expect(inserted == runs)
+    #expect(inserted == runs + 2)
     #expect(skipped == 2)
     #expect(await field.unconfirmed == 1)
     #expect(controller.pending != nil)
     controller.clearPending()
     #expect(controller.pending == nil)
     print("Lifecycle completions=\(inserted + skipped + 1) inserted=\(inserted) focusFallback=\(skipped) unconfirmed=1")
+}
+
+private actor WindowEditor: TextDelivery {
+    static let pid = pid_t.max
+    enum Focus { case original, other, away, movedCaret }
+    var focus = Focus.original
+    var reply = DeliveryResult.changed
+    var edits = 0
+    var deferred = 0
+    func switchTo(_ value: Focus) { focus = value }
+    func returnResult(_ value: DeliveryResult) { reply = value }
+
+    func destination(pid: pid_t) -> Destination? {
+        guard focus != .away else { return nil }
+        let window = AXUIElementCreateApplication(focus == .other ? 43 : 42)
+        let field = AXUIElementCreateApplication(44)
+        return Destination(pid: Self.pid, window: window, field: field,
+            selection: CFRange(location: focus == .movedCaret ? 1 : 0, length: 0),
+            role: kAXTextAreaRole, terminal: false, bundleID: "fixture.editor")
+    }
+
+    func insert(_ text: String, at target: Destination?) -> DeliveryResult {
+        guard let target else { return .manual }
+        guard let field = destination(pid: target.pid), target.matches(field) else {
+            deferred += 1
+            return .awaitingFocus
+        }
+        edits += 1
+        return reply
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["DOTTO_TEST_WAV"] != nil))
+@MainActor func returnToOriginalEditor() async throws {
+    let path = try #require(ProcessInfo.processInfo.environment["DOTTO_TEST_WAV"])
+    let file = try AVAudioFile(forReading: URL(filePath: path))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+    try file.read(into: buffer)
+    let data = try #require(buffer.floatChannelData)
+    let samples = Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
+    let field = WindowEditor()
+    let controller = Dictation(delivery: field, bubble: nil, clickCount: { 0 }, recorder: { Fixture(samples) })
+    try await controller.speech.prepare()
+    func leave() async throws {
+        await field.switchTo(.original)
+        controller.press(uid: nil)
+        try await Task.sleep(for: .milliseconds(150))
+        controller.release()
+        controller.changedFocus(to: nil)
+        await field.switchTo(.away)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while controller.phase != .idle && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(controller.pending != nil)
+    }
+    func activate(_ value: WindowEditor.Focus) async throws {
+        await field.switchTo(value)
+        for _ in 0..<4 { controller.changedFocus(to: WindowEditor.pid) }
+        try await Task.sleep(for: .milliseconds(400))
+    }
+
+    try await leave()
+    try await activate(.other)
+    #expect(await field.edits == 0)
+    try await activate(.original)
+    #expect(await field.edits == 1)
+    #expect(controller.pending == nil)
+
+    try await leave()
+    try await activate(.movedCaret)
+    try await activate(.original)
+    #expect(await field.edits == 1)
+    #expect(controller.pending != nil)
+
+    try await leave()
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let expected = try #require(controller.pending)
+    controller.copyPending(to: board)
+    #expect(board.string(forType: .string) == expected)
+    #expect(controller.pending == nil)
+    try await activate(.original)
+    #expect(await field.edits == 1)
+
+    try await leave()
+    controller.press(uid: nil)
+    controller.cancel()
+    try await activate(.original)
+    #expect(await field.edits == 1)
+    #expect(controller.pending == nil)
+
+    try await leave()
+    await field.returnResult(.unconfirmed)
+    try await activate(.original)
+    try await activate(.original)
+    #expect(await field.edits == 2)
+    #expect(await field.deferred == 5)
+    #expect(controller.pending != nil)
+    controller.clearPending()
 }

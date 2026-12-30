@@ -68,3 +68,32 @@ import Testing
     #expect(!before.observedEdit(target(14, pid: 0), utf16Count: count))
     #expect(before.observedEdit(target(14), utf16Count: count))
 }
+
+@Test func backgroundEditsNeedTheSameDocumentAndSelection() {
+    let item = AXUIElementCreateApplication(getpid())
+    let target = Destination(pid: getpid(), window: item, field: item,
+        selection: CFRange(location: 3, length: 1), role: kAXTextAreaRole, terminal: false,
+        bundleID: "com.apple.TextEdit", characterCount: 14, document: 101)
+    #expect(target.useDirectEdit)
+    #expect(target.canResume)
+    var changed = target
+    changed.characterCount = 16
+    #expect(!target.matches(changed))
+    changed = target
+    changed.document = 102
+    #expect(!target.matches(changed))
+    changed = target
+    changed.bundleID = "com.openai.codex"
+    #expect(!target.sameField(as: changed))
+    #expect(!changed.useDirectEdit)
+    #expect(changed.canResume)
+    for range in [nil, CFRange(location: -1, length: 0), CFRange(location: 3, length: -1)] {
+        let uncertain = Destination(pid: getpid(), window: item, field: item, selection: range,
+                                    role: kAXTextAreaRole, terminal: false, bundleID: "com.apple.TextEdit")
+        #expect(!uncertain.canResume)
+        #expect(!uncertain.useDirectEdit)
+    }
+    let terminal = Destination(pid: getpid(), window: item, field: item, selection: target.selection,
+                               role: kAXTextAreaRole, terminal: true)
+    #expect(!terminal.canResume)
+}
