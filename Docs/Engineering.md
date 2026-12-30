@@ -18,9 +18,9 @@ The panel draws recent meter values at 30 Hz while active. Reduce Motion slows t
 
 ### Switching apps and windows
 
-Dotto captures the focused field when you press the shortcut. A click or app switch during recording leaves the text for manual copy. After release, switching windows keeps the original destination. In TextEdit, Notes, Mail and Xcode, Dotto can edit a background field directly if it still belongs to the same window and its selection, character count and available document metadata match. It never brings the window forward.
+Dotto captures the focused field when you press the shortcut. A click or app switch during recording leaves the text for manual copy. After release, switching windows keeps the original destination. In TextEdit, Notes, Mail and Xcode, Dotto can edit a background field directly if it still belongs to the same window and its selection, character count and document identifier all match. It never brings the window forward.
 
-For editors that need Command-V, Dotto waits up to 60 seconds for the original field and selection to regain focus. It listens for activation and window or field changes in the original app. Moving the cursor in that field prevents the paste. Copying the dictation, starting a new hold or putting the Mac to sleep cancels the wait. Once Dotto sends a paste or makes an unconfirmed edit, it never repeats it automatically.
+If the document identifier is missing or the editor needs Command-V, Dotto waits up to 60 seconds for the original field and selection to regain focus. It listens for activation and window or field changes in the original app. If the app doesn't support those notifications, Dotto checks for focus twice a second during the wait. Moving the cursor in that field prevents the paste. Copying the dictation, starting a new hold or putting the Mac to sleep cancels the wait. Once Dotto sends a paste or makes an unconfirmed edit, it never repeats it automatically.
 
 ## Model and software pins
 

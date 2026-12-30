@@ -16,7 +16,7 @@ struct Destination: @unchecked Sendable {
     let terminal: Bool
     var bundleID: String? = nil
     var characterCount: Int? = nil
-    var document: Int? = nil
+    var document: String? = nil
 
     func sameField(as other: Destination) -> Bool {
         pid == other.pid && bundleID == other.bundleID && CFEqual(window, other.window)
@@ -43,6 +43,10 @@ struct Destination: @unchecked Sendable {
                 "com.apple.dt.Xcode"].contains(bundleID)
     }
 
+    var canEditInBackground: Bool {
+        useDirectEdit && characterCount != nil && document?.isEmpty == false
+    }
+
     func observedEdit(_ next: Destination, utf16Count: Int) -> Bool {
         guard sameField(as: next), let before = selection, let after = next.selection,
               before.location >= 0, after.location > before.location, after.length == 0 else { return false }
@@ -52,7 +56,7 @@ struct Destination: @unchecked Sendable {
 
 protocol TextDelivery: Sendable {
     func destination(pid: pid_t) async -> Destination?
-    func insert(_ text: String, at target: Destination?) async -> DeliveryResult
+    func insert(_ text: String, at target: Destination?, onReturn: Bool) async -> DeliveryResult
 }
 
 actor Delivery: TextDelivery {
@@ -90,6 +94,11 @@ actor Delivery: TextDelivery {
               (attribute(field, "AXProtectedContent") as? Bool) != true else { return nil }
         let terminal = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"]
             .contains(app.bundleIdentifier ?? "")
+        // Keep the exact identifier only for this hold and its short recovery
+        // window. A missing identifier disallows background writes.
+        let document = attribute(window, kAXDocumentAttribute) as? String
+        let count = attribute(field, kAXNumberOfCharactersAttribute) as? Int
+        // Read the selection last so a direct write uses the freshest range.
         var selection: CFRange?
         if let item = attribute(field, kAXSelectedTextRangeAttribute), CFGetTypeID(item) == AXValueGetTypeID() {
             var range = CFRange()
@@ -97,9 +106,6 @@ actor Delivery: TextDelivery {
         }
         guard [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role)
                 || selection != nil || (terminal && role == kAXGroupRole) else { return nil }
-        // Compare document identity without retaining a path, URL or any field contents.
-        let document = (attribute(window, kAXDocumentAttribute) as? String)?.hashValue
-        let count = attribute(field, kAXNumberOfCharactersAttribute) as? Int
         return Destination(pid: pid, window: window, field: field, selection: selection, role: role,
                            terminal: terminal, bundleID: app.bundleIdentifier,
                            characterCount: count, document: document)
@@ -148,23 +154,20 @@ actor Delivery: TextDelivery {
         return .unconfirmed
     }
 
-    func insert(_ text: String, at target: Destination?) async -> DeliveryResult {
+    func insert(_ text: String, at target: Destination?, onReturn: Bool = false) async -> DeliveryResult {
         guard let target, !text.isEmpty, !Task.isCancelled else { return .manual }
         let current = destination(pid: target.pid)
         let focused = current.map(target.matches) == true
         if let current, target.sameField(as: current), !focused { return .manual }
         // A different field in the same window may mean a new tab, document
         // or chat. Do not edit it or a hidden control behind it.
-        if !focused && (!target.useDirectEdit || !leftWindow(target)) { return away(target) }
+        if !focused && (onReturn || !target.canEditInBackground || !leftWindow(target)) { return away(target) }
         var writable = DarwinBoolean(false)
         let key = kAXSelectedTextAttribute as CFString
-        if target.useDirectEdit, AXUIElementIsAttributeSettable(target.field, key, &writable) == .success,
+        if !onReturn, target.useDirectEdit, AXUIElementIsAttributeSettable(target.field, key, &writable) == .success,
            writable.boolValue {
-            if !focused {
-                guard target.characterCount != nil, let pinned = original(target) else { return away(target) }
-                guard target.matches(pinned) else { return .manual }
-            }
-            guard !Task.isCancelled else { return .manual }
+            guard let pinned = focused ? destination(pid: target.pid) : original(target) else { return away(target) }
+            guard target.matches(pinned), !Task.isCancelled else { return .manual }
             switch AXUIElementSetAttributeValue(target.field, key, text as CFString) {
             case .success: return await checkEdit(at: target, count: text.utf16.count)
             case .attributeUnsupported, .notImplemented: break
@@ -174,13 +177,8 @@ actor Delivery: TextDelivery {
         guard focused else { return away(target) }
         guard Self.modifiersReleased else { return away(target) }
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
-              !text.contains(where: { $0.isNewline && target.terminal }),
-              let source = CGEventSource(stateID: .privateState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+              !text.contains(where: { $0.isNewline && target.terminal })
         else { return .manual }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
         let snapshot = await Clipboard.snapshot()
         guard let now = destination(pid: target.pid), target.matches(now) else { return away(target) }
         guard !Task.isCancelled, let change = await Clipboard.place(text, expected: snapshot.change, pid: target.pid)
@@ -192,16 +190,10 @@ actor Delivery: TextDelivery {
             await Clipboard.restore(snapshot, ifUnchanged: change)
             return away(target)
         }
-        guard await Clipboard.unchanged(change), !Task.isCancelled else {
+        if let failure = await Self.submitPaste(to: target.pid, change: change) {
             await Clipboard.restore(snapshot, ifUnchanged: change)
-            return .manual
+            return failure == .awaitingFocus ? away(target) : failure
         }
-        guard NSRunningApplication(processIdentifier: target.pid)?.isActive == true, Self.modifiersReleased else {
-            await Clipboard.restore(snapshot, ifUnchanged: change)
-            return away(target)
-        }
-        down.postToPid(target.pid)
-        up.postToPid(target.pid)
         if snapshot.items != nil {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(650))
@@ -209,6 +201,23 @@ actor Delivery: TextDelivery {
             }
         }
         return await checkEdit(at: target, count: text.utf16.count)
+    }
+
+    // A deferred delivery only uses this path. Copy, expiry and a new hold
+    // cancel it on the same actor, with no suspension between check and post.
+    @MainActor private static func submitPaste(to pid: pid_t, change: Int) -> DeliveryResult? {
+        guard !Task.isCancelled, Clipboard.unchanged(change), CGPreflightPostEventAccess(),
+              let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+        else { return .manual }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, modifiersReleased
+        else { return .awaitingFocus }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return nil
     }
 }
 
@@ -267,6 +276,7 @@ enum Clipboard {
 @MainActor
 final class ReturnToField {
     let target: Destination
+    private(set) var needsPolling = true
     private var observer: AXObserver?
     private let onChange: () -> Void
 
@@ -283,9 +293,11 @@ final class ReturnToField {
         guard status == .success, let created else { return }
         let root = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(root, 0.15)
-        for name in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
-            AXObserverAddNotification(created, root, name as CFString, Unmanaged.passUnretained(self).toOpaque())
+        let names = [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification]
+        needsPolling = !names.allSatisfy { name in
+            AXObserverAddNotification(created, root, name as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success
         }
+        guard !needsPolling else { return }
         observer = created
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
     }

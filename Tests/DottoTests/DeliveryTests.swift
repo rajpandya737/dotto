@@ -73,14 +73,20 @@ import Testing
     let item = AXUIElementCreateApplication(getpid())
     let target = Destination(pid: getpid(), window: item, field: item,
         selection: CFRange(location: 3, length: 1), role: kAXTextAreaRole, terminal: false,
-        bundleID: "com.apple.TextEdit", characterCount: 14, document: 101)
+        bundleID: "com.apple.TextEdit", characterCount: 14, document: "file:///one.txt")
     #expect(target.useDirectEdit)
     #expect(target.canResume)
     var changed = target
+    #expect(target.canEditInBackground)
+    changed.document = nil
+    #expect(!changed.canEditInBackground)
+    changed = target
+    changed.characterCount = nil
+    #expect(!changed.canEditInBackground)
     changed.characterCount = 16
     #expect(!target.matches(changed))
     changed = target
-    changed.document = 102
+    changed.document = "file:///two.txt"
     #expect(!target.matches(changed))
     changed = target
     changed.bundleID = "com.openai.codex"

@@ -113,7 +113,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             keyboard.stop()
             dictation.cancel()
-            dictation.clearPending()
+            dictation.requireManualCopy()
         }
         let verified = Access.status(mic: mic, trusted: trusted, canPost: canPost, listening: keyboard.active)
         if access != verified {

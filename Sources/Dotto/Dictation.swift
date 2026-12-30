@@ -9,15 +9,15 @@ final class Dictation {
     @MainActor private final class Hold {
         let start = ContinuousClock.now
         let capture: any Recording
-        let clicks: UInt32
+        let inputCount: UInt32
         let pid: pid_t
         let destination: Task<Destination?, Never>
         var work: Task<Void, Never>?
         var phase: Phase = .recording
         var focusChanged = false
 
-        init(pid: pid_t, clicks: UInt32, capture: any Recording, delivery: any TextDelivery) {
-            self.clicks = clicks
+        init(pid: pid_t, inputCount: UInt32, capture: any Recording, delivery: any TextDelivery) {
+            self.inputCount = inputCount
             self.capture = capture
             self.pid = pid
             destination = Task { await delivery.destination(pid: pid) }
@@ -28,13 +28,18 @@ final class Dictation {
     private let delivery: any TextDelivery
     private let bubble: Bubble?
     private let recorder: () -> any Recording
-    private let clickCount: () -> UInt32
+    private let inputCount: () -> UInt32
+    private let frontmostPID: () -> pid_t
 
     init(delivery: any TextDelivery = Delivery(), bubble: Bubble? = Bubble(),
-         clickCount: @escaping () -> UInt32 = {
+         frontmostPID: @escaping () -> pid_t = { NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1 },
+         inputCount: @escaping () -> UInt32 = {
+             // Include keyboard window switches even for a function-key shortcut.
              CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+                 &+ CGEventSource.counterForEventType(.combinedSessionState, eventType: .keyDown)
          }, recorder: @escaping () -> any Recording = { Capture() }) {
-        self.clickCount = clickCount
+        self.frontmostPID = frontmostPID
+        self.inputCount = inputCount
         self.delivery = delivery
         self.bubble = bubble
         self.recorder = recorder
@@ -50,8 +55,7 @@ final class Dictation {
     func press(uid: String?) {
         guard current == nil else { return }
         clearPending()
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        let hold = Hold(pid: pid, clicks: clickCount(), capture: recorder(), delivery: delivery)
+        let hold = Hold(pid: frontmostPID(), inputCount: inputCount(), capture: recorder(), delivery: delivery)
         current = hold
         hold.capture.start(uid: uid) { [weak self, weak hold] issue in
             Task { @MainActor in
@@ -69,7 +73,7 @@ final class Dictation {
         let released = CACurrentMediaTime()
         // Only changes before key-up invalidate the intent. A switch during
         // the microphone tail or recognition must not erase the original field.
-        let keepTarget = !hold.focusChanged && clickCount() == hold.clicks
+        let keepTarget = !hold.focusChanged && inputCount() == hold.inputCount && frontmostPID() == hold.pid
         hold.work = Task { [weak self, weak hold] in
             guard let self, let hold else { return }
             do {
@@ -88,7 +92,7 @@ final class Dictation {
                 guard current === hold else { return }
                 hold.phase = .pasting
                 let target = keepTarget ? destination : nil
-                let result = await delivery.insert(text, at: target)
+                let result = await delivery.insert(text, at: target, onReturn: false)
                 guard current === hold else { return }
                 log.info("Release to delivery \(Int((CACurrentMediaTime() - released) * 1000)) ms")
                 switch result {
@@ -145,15 +149,21 @@ final class Dictation {
             defer { if self.waiting === waiting { self.resume = nil } }
             // Window activation can precede the field regaining focus. Let
             // the app settle and let the user release Command after Cmd-Tab.
-            for delay in [90, 160, 300, 500] {
+            var delay = 90
+            while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
                 guard self.waiting === waiting, !Task.isCancelled else { return }
+                delay = min(delay * 2, 500)
                 guard let field = await delivery.destination(pid: waiting.target.pid),
-                      waiting.target.sameField(as: field) else { continue }
+                      waiting.target.sameField(as: field) else {
+                    // Apps without focus notifications need a bounded fallback.
+                    if delay == 500 && !waiting.needsPolling { return }
+                    continue
+                }
                 guard self.waiting === waiting, !Task.isCancelled else { return }
                 // Never retry a posted key or an acknowledged AX edit.
                 let result = waiting.target.matches(field)
-                    ? await delivery.insert(text, at: waiting.target) : .manual
+                    ? await delivery.insert(text, at: waiting.target, onReturn: true) : .manual
                 guard self.waiting === waiting, !Task.isCancelled else { return }
                 if result == .awaitingFocus { continue }
                 stopWaiting()
@@ -169,6 +179,12 @@ final class Dictation {
         waiting = nil
         resume?.cancel()
         resume = nil
+    }
+
+    func requireManualCopy() {
+        guard waiting != nil else { return }
+        stopWaiting()
+        notify(Self.message(for: .manual))
     }
 
     func copyPending(to board: NSPasteboard = .general) {

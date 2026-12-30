@@ -28,7 +28,7 @@ private actor Field: TextDelivery {
         let item = AXUIElementCreateApplication(getpid())
         return Destination(pid: getpid(), window: item, field: item, selection: nil, role: kAXTextFieldRole, terminal: false)
     }
-    func insert(_ text: String, at target: Destination?) -> DeliveryResult {
+    func insert(_ text: String, at target: Destination?, onReturn: Bool) -> DeliveryResult {
         guard target != nil else {
             skipped += 1
             return .manual
@@ -78,10 +78,12 @@ private actor Field: TextDelivery {
     let samples = Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
     let field = Field()
     var clicks: UInt32 = 0
-    let controller = Dictation(delivery: field, bubble: nil, clickCount: { clicks }, recorder: { Fixture(samples) })
+    var active: pid_t = 1
+    let controller = Dictation(delivery: field, bubble: nil, frontmostPID: { active },
+                               inputCount: { clicks }, recorder: { Fixture(samples) })
     try await controller.speech.prepare()
     let runs = Int(environment["DOTTO_RUNS"] ?? "") ?? 100
-    for index in 0..<(runs + 5) {
+    for index in 0..<(runs + 6) {
         if index == runs + 4 { await field.ignoreNextEdit() }
         controller.press(uid: nil)
         #expect(controller.phase == .recording)
@@ -89,6 +91,7 @@ private actor Field: TextDelivery {
         // While recording, navigation still invalidates the target.
         if index == runs { controller.changedFocus(to: nil) }
         if index == runs + 1 { clicks += 1 }
+        if index == runs + 5 { active = 2 } // activation notification arrives late
         controller.release()
         controller.release()
         // After release, delivery must receive the original target.
@@ -103,7 +106,7 @@ private actor Field: TextDelivery {
     let inserted = await field.insertions
     let skipped = await field.skipped
     #expect(inserted == runs + 2)
-    #expect(skipped == 2)
+    #expect(skipped == 3)
     #expect(await field.unconfirmed == 1)
     #expect(controller.pending != nil)
     controller.clearPending()
@@ -130,13 +133,14 @@ private actor WindowEditor: TextDelivery {
             role: kAXTextAreaRole, terminal: false, bundleID: "fixture.editor")
     }
 
-    func insert(_ text: String, at target: Destination?) -> DeliveryResult {
+    func insert(_ text: String, at target: Destination?, onReturn: Bool) -> DeliveryResult {
         guard let target else { return .manual }
         guard let field = destination(pid: target.pid), target.matches(field) else {
             deferred += 1
             return .awaitingFocus
         }
-        edits += 1
+        #expect(onReturn)
+        if reply != .awaitingFocus { edits += 1 }
         return reply
     }
 }
@@ -150,7 +154,8 @@ private actor WindowEditor: TextDelivery {
     let data = try #require(buffer.floatChannelData)
     let samples = Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
     let field = WindowEditor()
-    let controller = Dictation(delivery: field, bubble: nil, clickCount: { 0 }, recorder: { Fixture(samples) })
+    let controller = Dictation(delivery: field, bubble: nil, frontmostPID: { WindowEditor.pid },
+                               inputCount: { 0 }, recorder: { Fixture(samples) })
     try await controller.speech.prepare()
     func leave() async throws {
         await field.switchTo(.original)
@@ -206,7 +211,27 @@ private actor WindowEditor: TextDelivery {
     try await activate(.original)
     try await activate(.original)
     #expect(await field.edits == 2)
-    #expect(await field.deferred == 5)
     #expect(controller.pending != nil)
+
+    // Losing access stops automation but leaves the only copy recoverable.
+    try await leave()
+    controller.requireManualCopy()
+    try await activate(.original)
+    #expect(await field.edits == 2)
+    #expect(controller.pending != nil)
+
+    // No activation callback or AX notifications. Simulate Command still
+    // being held even after the original field comes back.
+    try await leave()
+    try await Task.sleep(for: .milliseconds(1250))
+    await field.returnResult(.awaitingFocus)
+    await field.switchTo(.original)
+    try await Task.sleep(for: .milliseconds(1500))
+    #expect(await field.edits == 2)
+    await field.returnResult(.changed)
+    try await Task.sleep(for: .milliseconds(850))
+    #expect(controller.pending == nil)
+    #expect(await field.edits == 3)
+    #expect(await field.deferred == 7)
     controller.clearPending()
 }
