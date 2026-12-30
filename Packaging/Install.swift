@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 @main
 enum Install {
@@ -17,7 +18,11 @@ enum Install {
             case "app":
                 let source = URL(fileURLWithPath: args[0]).deletingLastPathComponent().appendingPathComponent("Dotto.app")
                 if files.fileExists(atPath: target.path) {
+                    let compatible = matchesInstalledIdentity(source, installed: target)
                     _ = try files.replaceItemAt(target, withItemAt: source, options: .usingNewMetadataOnly)
+                    if !compatible {
+                        print("The app signature changed. macOS may ask you to approve Dotto again.")
+                    }
                 } else {
                     try files.moveItem(at: source, to: target)
                 }
@@ -27,6 +32,19 @@ enum Install {
             FileHandle.standardError.write(Data("Dotto installation failed. \(error.localizedDescription)\n".utf8))
             exit(1)
         }
+    }
+
+    // macOS checks the new code against the previous app's designated requirement.
+    // This predicts when an update may need approval without reading any privacy settings.
+    private static func matchesInstalledIdentity(_ update: URL, installed: URL) -> Bool {
+        var oldCode, newCode: SecStaticCode?
+        var requirement: SecRequirement?
+        let flags = SecCSFlags(rawValue: 0)
+        guard SecStaticCodeCreateWithPath(installed as CFURL, flags, &oldCode) == errSecSuccess,
+              let oldCode, SecCodeCopyDesignatedRequirement(oldCode, flags, &requirement) == errSecSuccess,
+              let requirement, SecStaticCodeCreateWithPath(update as CFURL, flags, &newCode) == errSecSuccess,
+              let newCode else { return false }
+        return SecStaticCodeCheckValidity(newCode, flags, requirement) == errSecSuccess
     }
 
     private struct Failure: LocalizedError {

@@ -36,17 +36,38 @@ The [installer](install.sh) builds Dotto in `~/Applications`. It verifies the ca
 
 ## First use
 
-1. Click Dotto in the menu bar. Allow **Microphone** for recording, **Input Monitoring** for modifier keys, and the permission Dotto opens for pasting.
+1. Click Dotto in the menu bar. Follow each prompt to allow recording and pasting. Modifier keys also need **Input Monitoring**. When Dotto is ready, the menu shows which key to hold.
 2. Under **Input Device**, keep **System Default** to follow macOS or pick a mic just for Dotto. If that mic disconnects, reconnect it or choose another.
 3. Use **Change Shortcut** to pick either side of Option, Control, Shift or Command. You can also choose Fn / Globe or F1 through F20.
 4. Make sure no other app uses the same keyboard shortcut.
 
-The permission for pasting is under **Privacy & Security**. Look for **Accessibility** through macOS 26, **Device Control and Data Access** on macOS 27.0–27.2, or **System & App Protection Override** on macOS 27.3 and later. Dotto uses this access to check the focused field and send ⌘V.
-
 Each transcript replaces the contents of your clipboard. If you switch windows before the paste, press <kbd>⌘</kbd> + <kbd>V</kbd> to paste it yourself.
 
+### If a permission looks enabled but Dotto still asks
+
+An update can leave a switch pointing to an older build. In Dotto’s menu, choose **Already enabled?** → **Show App and Open Settings**. Finder selects the exact copy of Dotto you’re running.
+
+1. In the pane that opens, select Dotto and click **−** to remove the old entry.
+2. Click **+** and drag Dotto from Finder into the file picker. You can also press **⇧⌘G** and enter `~/Applications/Dotto.app`.
+3. Click **Open** and turn on Dotto. If needed, choose **Already enabled?** → **Reopen Dotto**.
+
+For **Microphone**, use **Check Microphone Access** instead. If Dotto is already on, switch it off and back on, then reopen Dotto.
+
 <details>
-<summary>Updates and permissions</summary>
+<summary>Which setting lets Dotto paste?</summary>
+
+Dotto checks the focused field before sending ⌘V. The name of this permission under **Privacy & Security** depends on macOS.
+
+| macOS | Setting |
+| --- | --- |
+| 14 through 26 | Accessibility |
+| 27.0 through 27.2 | Device Control and Data Access |
+| 27.3 and later | System & App Protection Override |
+
+</details>
+
+<details>
+<summary>Updating Dotto</summary>
 
 To update, quit Dotto and run these commands inside the `dotto` folder. They also work if you installed from the old `v1.0.0` tag.
 
@@ -55,6 +76,14 @@ git switch main && git pull --ff-only &&
   ./install.sh && open ~/Applications/Dotto.app
 ```
 
-macOS may ask for permissions again after an update. If an enabled permission doesn't work, quit Dotto, remove its entry in the affected **Privacy & Security** pane, add `~/Applications/Dotto.app` and reopen it.
+The installer warns if the new build doesn’t match the previous app’s signing identity. It never resets privacy settings.
+
+If you already have a code signing certificate, you can use the same identity on every install to help macOS recognize updates. Find the identity with `security find-identity -v -p codesigning` and use its fingerprint in place of `YOUR_IDENTITY`.
+
+```sh
+DOTTO_SIGNING_IDENTITY="YOUR_IDENTITY" ./install.sh
+```
+
+The first switch from local signing to a certificate may require fresh approval. The installer won’t silently replace a certificate-signed copy with an ad hoc build.
 
 </details>

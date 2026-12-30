@@ -17,6 +17,8 @@ cp -R .build/checkouts/FluidAudio/ThirdPartyLicenses "$app/Contents/Resources/"
 swift Packaging/Icon.swift "$stage/Dotto.iconset"
 iconutil -c icns "$stage/Dotto.iconset" -o "$app/Contents/Resources/Dotto.icns"
 plutil -lint "$app/Contents/Info.plist" Packaging/entitlements.plist >&2
-codesign --force --sign - --options runtime --entitlements Packaging/entitlements.plist "$app" >&2
+# Only use a Keychain identity the person running the build explicitly selected.
+identity="${DOTTO_SIGNING_IDENTITY:--}"
+codesign --force --sign "$identity" --options runtime --entitlements Packaging/entitlements.plist "$app" >&2
 codesign --verify --deep --strict --verbose=2 "$app" >&2
 print -r -- "$app"

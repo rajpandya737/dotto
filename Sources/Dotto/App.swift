@@ -22,6 +22,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum ModelState { case loading, downloading, ready, failed }
     private var modelState = ModelState.loading
     private var sleeping = false
+    private var reopening = false
     private var watchdog: Task<Void, Never>?
     private var permissionCheck: Timer?
     private let shortcutMenu = ShortcutMenu()
@@ -31,6 +32,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let message = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let grant = NSMenuItem(title: "", action: #selector(allow), keyEquivalent: "")
+    private let help = NSMenuItem(title: "Already enabled?", action: #selector(permissionHelp), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -39,6 +41,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         grant.target = self
         grant.isHidden = true
         menu.addItem(grant)
+        help.target = self
+        help.isHidden = true
+        menu.addItem(help)
         shortcutMenu.choose = { [weak self] key in self?.changeShortcut(to: key) }
         menu.addItem(shortcutMenu.item)
         inputMenu.choose = { [weak self] device in
@@ -111,6 +116,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         let available = session.phase == .idle && !shortcut.held
+        // The normal permission timer can pause while a menu is tracking.
+        if available, modelState == .ready, !help.isHidden { updateReadiness() }
         shortcutMenu.update(selected: shortcut.key, available: available)
         inputMenu.refresh(available: available)
         reminder.isHidden = !NSWorkspace.shared.runningApplications.contains {
@@ -131,11 +138,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateReadiness() {
-        guard !sleeping else { return }
+        guard !sleeping, !reopening else { return }
         permissionCheck?.invalidate()
         permissionCheck = nil
         grant.isHidden = true
         grant.representedObject = nil
+        help.isHidden = true
         if modelState == .failed {
             disable()
             display("Couldn’t load Parakeet v3", "exclamationmark.circle")
@@ -153,6 +161,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             grant.title = (missing == .accessibility ? "Open " : "Enable ") + title + "…"
             grant.representedObject = missing
             grant.isHidden = false
+            help.isHidden = false
             permissionCheck = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.updateReadiness() }
             }
@@ -162,6 +171,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             display("\(shortcut.key.title) unavailable. Choose another shortcut.", "exclamationmark.circle")
         } else {
             display("Reopen Dotto after granting Input Monitoring", "exclamationmark.circle")
+            help.isHidden = false
         }
     }
 
@@ -171,6 +181,44 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let displayed = grant.representedObject as? Access,
               Access.missing(for: shortcut.key) == displayed else { updateReadiness(); return }
         displayed.request()
+    }
+
+    @objc private func permissionHelp() {
+        guard session.phase == .idle, !sleeping, !reopening else { return }
+        updateReadiness()
+        guard !help.isHidden else { return }
+        // If all checks passed but the modifier event tap failed, offer the input guide.
+        let permission = grant.representedObject as? Access ?? .input
+        permissionCheck?.invalidate()
+        let guide = PermissionGuide(permission: permission, appURL: Bundle.main.bundleURL)
+        NSApp.activate()
+        let response = guide.alert().runModal()
+        updateReadiness()
+        guard !help.isHidden, !sleeping, !reopening,
+              (grant.representedObject as? Access ?? .input) == permission else { return }
+        switch response {
+        case .alertFirstButtonReturn: guide.openSettings()
+        case .alertThirdButtonReturn: reopen()
+        default: break
+        }
+    }
+
+    private func reopen() {
+        reopening = true
+        disable()
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = false
+        Task {
+            let next = try? await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config)
+            if let next, next.processIdentifier != ProcessInfo.processInfo.processIdentifier, !next.isTerminated {
+                NSApp.terminate(nil)
+            } else {
+                reopening = false
+                updateReadiness()
+                display("Couldn’t reopen Dotto. Quit and open it from Finder.", "exclamationmark.circle")
+            }
+        }
     }
 
     @objc private func suspend(_ notification: Notification) {

@@ -21,6 +21,13 @@ check_destination() {
 }
 
 check_destination
+if [[ -d "$app" && -z "${DOTTO_SIGNING_IDENTITY:-}" ]]; then
+    # Don't silently replace a certificate-signed install with an ad hoc one.
+    signature=$(codesign -dvv "$app" 2>&1) || signature=""
+    if [[ "$signature" == *'Authority='* ]]; then
+        fail 'This copy uses a signing certificate. Set DOTTO_SIGNING_IDENTITY to the same identity, or explicitly use "-" to switch to local signing and approve permissions again.'
+    fi
+fi
 mkdir -p "${app:h}"
 stage=$(mktemp -d "${app:h}/.dotto-install.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -35,4 +42,5 @@ codesign --verify --deep --strict "$stage/Dotto.app"
 check_destination
 "$stage/install" app "$app"
 print -r -- "Installed $app"
-print 'Open Dotto from ~/Applications and grant the permissions listed in its menu.'
+print 'Open Dotto from ~/Applications. Click its menu bar icon and follow the permission prompts.'
+print 'If a switch is on but Dotto still asks, choose “Already enabled?” in its menu.'

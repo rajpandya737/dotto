@@ -13,3 +13,4 @@ if [[ -d "$frameworks/Testing.framework" ]]; then
 fi
 DOTTO_TEST_WAV="$fixture/speech.wav" swift test -c release --disable-xctest --enable-swift-testing \
     --disable-automatic-resolution --disable-index-store -j 2 "${flags[@]}"
+zsh Tests/installer.zsh
