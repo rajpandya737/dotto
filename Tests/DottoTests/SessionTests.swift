@@ -242,18 +242,30 @@ private actor Composer: TextDelivery {
     var calls = 0
     var edits = 0
     var moved = false
-    func reset(missing: Int = 0) {
+    private var missingSelection = Set<Int>()
+    private var pauseFirst = false
+    private var suspended: CheckedContinuation<Void, Never>?
+    var lookupStarted: Bool { suspended != nil }
+    func finishLookup() {
+        suspended?.resume()
+        suspended = nil
+    }
+    func reset(missing: Int = 0, missingSelection: Set<Int> = [], pauseFirst: Bool = false) {
         misses = missing
         calls = 0
         moved = false
+        self.missingSelection = missingSelection
+        self.pauseFirst = pauseFirst
     }
     func moveCaret() { moved = true }
-    func destination(pid: pid_t) -> Destination? {
+    func destination(pid: pid_t) async -> Destination? {
         calls += 1
+        if pauseFirst && calls == 1 { await withCheckedContinuation { suspended = $0 } }
         guard calls > misses else { return nil }
         let item = AXUIElementCreateApplication(pid)
+        let range = missingSelection.contains(calls) ? nil : CFRange(location: moved ? 1 : 0, length: 0)
         return Destination(pid: pid, window: item, field: item,
-                           selection: CFRange(location: moved ? 1 : 0, length: 0),
+                           selection: range,
                            role: kAXGroupRole, terminal: false, bundleID: "com.openai.codex", characterCount: 4)
     }
     func insert(_ text: String, at target: Destination?, onReturn: Bool) -> DeliveryResult {
@@ -299,6 +311,7 @@ private actor Composer: TextDelivery {
     try await Task.sleep(for: .milliseconds(160))
     clicks += 1
     try await finish()
+    #expect(await editor.calls == 2)
     #expect(await editor.edits == 2)
     #expect(controller.pending == nil)
 
@@ -319,5 +332,26 @@ private actor Composer: TextDelivery {
     try await finish()
     #expect(await editor.edits == 2)
     #expect(controller.pending != nil)
+
+    // The first query and the first release check both lack a selection.
+    await editor.reset(missingSelection: [1, 3])
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(220))
+    clicks += 1
+    try await finish()
+    #expect(await editor.calls == 4)
+    #expect(await editor.edits == 3)
+    #expect(controller.pending == nil)
+
+    await editor.reset(pauseFirst: true)
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(170))
+    #expect(await editor.lookupStarted)
+    controller.release()
+    await editor.finishLookup()
+    try await finish()
+    #expect(await editor.calls == 1)
+    #expect(await editor.edits == 4)
+    #expect(controller.pending == nil)
     controller.clearPending()
 }

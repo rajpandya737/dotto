@@ -12,6 +12,7 @@ final class Dictation {
         let inputCount: UInt32
         let pid: pid_t
         var destination: Task<Destination?, Never>?
+        var readingField = false
         var work: Task<Void, Never>?
         var phase: Phase = .recording
         var focusChanged = false
@@ -74,21 +75,26 @@ final class Dictation {
     // acquire a replacement field after navigation or while transcribing.
     private func captureDestination(_ hold: Hold) async -> Destination? {
         func unchanged() -> Bool {
-            current === hold && hold.work == nil && !hold.focusChanged && !Task.isCancelled
+            current === hold && !hold.focusChanged && !Task.isCancelled
                 && frontmostPID() == hold.pid && inputCount() == hold.inputCount
         }
+        var partial: Destination?
         for delay in [0, 60, 140, 300, 500] {
+            guard hold.work == nil else { break }
             if delay > 0 {
-                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return nil }
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { break }
             }
-            guard unchanged() else { return nil }
-            if let target = await delivery.destination(pid: hold.pid) {
-                guard unchanged() else { return nil }
-                if delay > 0 { log.notice("Captured the text field after a delayed Accessibility response") }
-                return target
-            }
+            guard hold.work == nil, unchanged() else { break }
+            hold.readingField = true
+            let field = await delivery.destination(pid: hold.pid)
+            hold.readingField = false
+            guard unchanged() else { break }
+            guard let field else { continue }
+            if let partial, !partial.canRefine(with: field) { break }
+            partial = field
+            if field.terminal || (field.selection != nil && field.characterCount != nil) { break }
         }
-        return nil
+        return partial
     }
 
     func release() {
@@ -99,12 +105,14 @@ final class Dictation {
         // the microphone tail or recognition must not erase the original field.
         let stayedInApp = !hold.focusChanged && frontmostPID() == hold.pid
         let inputChanged = inputCount() != hold.inputCount
-        // A completed lookup retains its value. Stop any remaining backoff.
-        hold.destination?.cancel()
+        // Let a lookup started before key-up finish. Cancel only the wait for
+        // a future attempt, retaining any field we already established.
+        if !hold.readingField { hold.destination?.cancel() }
         // A click alone doesn't establish that the user moved the cursor. Check
         // the original field at key-up, in parallel with the last audio packet.
-        let verification = stayedInApp && inputChanged ? Task { [delivery, pid = hold.pid] in
-            await delivery.destination(pid: pid)
+        let verification = stayedInApp && inputChanged ? Task { [delivery, capture = hold.destination] () -> Destination? in
+            guard let original = await capture?.value, original.canResume else { return nil }
+            return await delivery.recheck(original)
         } : nil
         hold.work = Task { [weak self, weak hold] in
             defer { verification?.cancel() }
@@ -214,7 +222,7 @@ final class Dictation {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
                 guard self.waiting === waiting, !Task.isCancelled else { return }
                 delay = min(delay * 2, 500)
-                guard let field = await delivery.destination(pid: waiting.target.pid),
+                guard let field = await delivery.recheck(waiting.target),
                       waiting.target.sameField(as: field) else {
                     // Apps without focus notifications need a bounded fallback.
                     if delay == 500 && !waiting.needsPolling { return }
