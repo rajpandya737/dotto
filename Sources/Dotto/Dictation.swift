@@ -11,16 +11,16 @@ final class Dictation {
         let capture: any Recording
         let inputCount: UInt32
         let pid: pid_t
-        let destination: Task<Destination?, Never>
+        var destination: Task<Destination?, Never>?
+        var readingField = false
         var work: Task<Void, Never>?
         var phase: Phase = .recording
         var focusChanged = false
 
-        init(pid: pid_t, inputCount: UInt32, capture: any Recording, delivery: any TextDelivery) {
+        init(pid: pid_t, inputCount: UInt32, capture: any Recording) {
             self.inputCount = inputCount
             self.capture = capture
             self.pid = pid
-            destination = Task { await delivery.destination(pid: pid) }
         }
     }
 
@@ -55,8 +55,12 @@ final class Dictation {
     func press(uid: String?) {
         guard current == nil else { return }
         clearPending()
-        let hold = Hold(pid: frontmostPID(), inputCount: inputCount(), capture: recorder(), delivery: delivery)
+        let hold = Hold(pid: frontmostPID(), inputCount: inputCount(), capture: recorder())
         current = hold
+        hold.destination = Task { [weak self, weak hold] in
+            guard let self, let hold else { return nil }
+            return await self.captureDestination(hold)
+        }
         hold.capture.start(uid: uid) { [weak self, weak hold] issue in
             Task { @MainActor in
                 guard let self, let hold, self.current === hold else { return }
@@ -67,14 +71,51 @@ final class Dictation {
         notify(nil)
     }
 
+    // Accessibility can take a moment to expose a newly focused editor. Never
+    // acquire a replacement field after navigation or while transcribing.
+    private func captureDestination(_ hold: Hold) async -> Destination? {
+        func unchanged() -> Bool {
+            current === hold && !hold.focusChanged && !Task.isCancelled
+                && frontmostPID() == hold.pid && inputCount() == hold.inputCount
+        }
+        var partial: Destination?
+        for delay in [0, 60, 140, 300, 500] {
+            guard hold.work == nil else { break }
+            if delay > 0 {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { break }
+            }
+            guard hold.work == nil, unchanged() else { break }
+            hold.readingField = true
+            let field = await delivery.destination(pid: hold.pid)
+            hold.readingField = false
+            guard unchanged() else { break }
+            guard let field else { continue }
+            if let partial, !partial.canRefine(with: field) { break }
+            partial = field
+            if field.terminal || (field.selection != nil && field.characterCount != nil) { break }
+        }
+        return partial
+    }
+
     func release() {
         guard let hold = current, hold.phase == .recording, hold.work == nil else { return }
         guard hold.start.duration(to: .now) >= .milliseconds(140) else { return cancel() }
         let released = CACurrentMediaTime()
         // Only changes before key-up invalidate the intent. A switch during
         // the microphone tail or recognition must not erase the original field.
-        let keepTarget = !hold.focusChanged && inputCount() == hold.inputCount && frontmostPID() == hold.pid
+        let stayedInApp = !hold.focusChanged && frontmostPID() == hold.pid
+        let inputChanged = inputCount() != hold.inputCount
+        // Let a lookup started before key-up finish. Cancel only the wait for
+        // a future attempt, retaining any field we already established.
+        if !hold.readingField { hold.destination?.cancel() }
+        // A click alone doesn't establish that the user moved the cursor. Check
+        // the original field at key-up, in parallel with the last audio packet.
+        let verification = stayedInApp && inputChanged ? Task { [delivery, capture = hold.destination] () -> Destination? in
+            guard let original = await capture?.value, original.canResume else { return nil }
+            return await delivery.recheck(original)
+        } : nil
         hold.work = Task { [weak self, weak hold] in
+            defer { verification?.cancel() }
             guard let self, let hold else { return }
             do {
                 // Leave the last audio packet time to arrive, including Bluetooth latency.
@@ -88,10 +129,28 @@ final class Dictation {
                 guard current === hold else { return }
                 log.notice("Recognition took \(Int((CACurrentMediaTime() - start) * 1000)) ms")
                 guard !text.isEmpty else { return end(hold, message: "No speech detected. Try again.") }
-                let destination = await hold.destination.value
+                let destination = await hold.destination?.value
+                let atRelease = await verification?.value
                 guard current === hold else { return }
                 hold.phase = .pasting
-                let target = keepTarget ? destination : nil
+                let target: Destination?
+                if !stayedInApp {
+                    log.notice("Manual copy because the active app changed during recording")
+                    target = nil
+                } else if destination == nil {
+                    log.notice("Manual copy because no editable field was captured")
+                    target = nil
+                } else if inputChanged {
+                    if let destination, destination.canResume, let atRelease, destination.matches(atRelease) {
+                        log.notice("Verified unchanged field and selection after input during recording")
+                        target = destination
+                    } else {
+                        log.notice("Manual copy because the original selection could not be verified at release")
+                        target = nil
+                    }
+                } else {
+                    target = destination
+                }
                 let result = await delivery.insert(text, at: target, onReturn: false)
                 guard current === hold else { return }
                 log.info("Release to delivery \(Int((CACurrentMediaTime() - released) * 1000)) ms")
@@ -100,10 +159,11 @@ final class Dictation {
                     log.notice("Observed expected caret movement in original field")
                     end(hold)
                 case .awaitingFocus, .manual, .unconfirmed:
-                    log.notice("Copy available. Edit unconfirmed=\(result == .unconfirmed)")
+                    log.notice("Copy available. Delivery status=\(String(describing: result), privacy: .public)")
                     let retry = result == .awaitingFocus ? target : nil
                     remember(text, target: retry)
                     end(hold, message: Self.message(for: result))
+                    offerCopy(for: result)
                 }
             } catch let issue as CaptureFailure {
                 end(hold, message: issue.message)
@@ -126,6 +186,14 @@ final class Dictation {
         case .manual: "Couldn’t paste here. Choose Copy Dictation."
         case .unconfirmed: "Check the field. If text is missing, choose Copy Dictation."
         }
+    }
+
+    private func offerCopy(for result: DeliveryResult) {
+        // Only offer immediate recovery when nothing was sent. An unconfirmed
+        // paste might still arrive, so keep its recovery in the menu.
+        guard result == .manual || result == .awaitingFocus else { return }
+        let label = result == .manual ? "Couldn’t paste" : "Waiting for original field"
+        bubble?.offerCopy(label) { [weak self] in self?.copyPending() }
     }
 
     private func remember(_ text: String, target: Destination?) {
@@ -154,7 +222,7 @@ final class Dictation {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
                 guard self.waiting === waiting, !Task.isCancelled else { return }
                 delay = min(delay * 2, 500)
-                guard let field = await delivery.destination(pid: waiting.target.pid),
+                guard let field = await delivery.recheck(waiting.target),
                       waiting.target.sameField(as: field) else {
                     // Apps without focus notifications need a bounded fallback.
                     if delay == 500 && !waiting.needsPolling { return }
@@ -167,8 +235,10 @@ final class Dictation {
                 guard self.waiting === waiting, !Task.isCancelled else { return }
                 if result == .awaitingFocus { continue }
                 stopWaiting()
+                bubble?.dismissOffer()
                 if result == .changed { clearPending() }
                 notify(Self.message(for: result))
+                offerCopy(for: result)
                 return
             }
         }
@@ -185,6 +255,7 @@ final class Dictation {
         guard waiting != nil else { return }
         stopWaiting()
         notify(Self.message(for: .manual))
+        offerCopy(for: .manual)
     }
 
     func copyPending(to board: NSPasteboard = .general) {
@@ -209,13 +280,14 @@ final class Dictation {
     private func end(_ hold: Hold, message: String? = nil) {
         guard current === hold else { return }
         current = nil
-        hold.destination.cancel()
+        hold.destination?.cancel()
         hold.work = nil
         bubble?.hide()
         notify(message)
     }
 
     func clearPending() {
+        bubble?.dismissOffer()
         stopWaiting()
         expiry?.cancel()
         expiry = nil

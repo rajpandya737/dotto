@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import os
+import OSLog
 
 // Neither a successful AX setter nor posting a key event is a delivery receipt.
 // awaitingFocus permits a later attempt because nothing has been sent yet.
@@ -25,9 +26,17 @@ struct Destination: @unchecked Sendable {
     }
 
     func matches(_ other: Destination) -> Bool {
-        sameField(as: other) && characterCount == other.characterCount
-            && selection?.location == other.selection?.location
-            && selection?.length == other.selection?.length
+        sameField(as: other) && characterCount == other.characterCount && sameSelection(as: other)
+    }
+
+    private func sameSelection(as other: Destination) -> Bool {
+        selection?.location == other.selection?.location && selection?.length == other.selection?.length
+    }
+
+    // A later read can fill gaps but must never replace known metadata.
+    func canRefine(with other: Destination) -> Bool {
+        sameField(as: other) && (selection == nil || sameSelection(as: other))
+            && (characterCount == nil || characterCount == other.characterCount)
     }
 
     var canResume: Bool {
@@ -64,6 +73,17 @@ struct Destination: @unchecked Sendable {
 protocol TextDelivery: Sendable {
     func destination(pid: pid_t) async -> Destination?
     func insert(_ text: String, at target: Destination?, onReturn: Bool) async -> DeliveryResult
+}
+
+extension TextDelivery {
+    // Some editors briefly omit the selection or count. Re-read only missing
+    // information. The caller still needs to verify an exact match.
+    func recheck(_ target: Destination) async -> Destination? {
+        let first = await destination(pid: target.pid)
+        if let first, first.matches(target) || !first.canRefine(with: target) { return first }
+        do { try await Task.sleep(for: .milliseconds(70)) } catch { return nil }
+        return await destination(pid: target.pid)
+    }
 }
 
 actor Delivery: TextDelivery {
@@ -131,7 +151,10 @@ actor Delivery: TextDelivery {
     private func away(_ target: Destination) -> DeliveryResult {
         guard !Task.isCancelled, target.canResume, AXIsProcessTrusted(),
               let app = NSRunningApplication(processIdentifier: target.pid),
-              !app.isTerminated, app.bundleIdentifier == target.bundleID else { return .manual }
+              !app.isTerminated, app.bundleIdentifier == target.bundleID else {
+            log.notice("Manual copy because the original editor cannot safely resume a paste")
+            return .manual
+        }
         return .awaitingFocus
     }
 
@@ -167,9 +190,12 @@ actor Delivery: TextDelivery {
 
     func insert(_ text: String, at target: Destination?, onReturn: Bool = false) async -> DeliveryResult {
         guard let target, !text.isEmpty, !Task.isCancelled else { return .manual }
-        let current = destination(pid: target.pid)
+        let current = await recheck(target)
         let focused = current.map(target.matches) == true
-        if let current, target.sameField(as: current), !focused { return .manual }
+        if let current, target.sameField(as: current), !focused {
+            log.notice("Manual copy because the selection or character count no longer matches")
+            return .manual
+        }
         // A different field in the same window may mean a new tab, document
         // or chat. Do not edit it or a hidden control behind it.
         if !focused && (onReturn || !target.canEditInBackground || !leftWindow(target)) { return away(target) }
@@ -190,10 +216,14 @@ actor Delivery: TextDelivery {
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
               !text.contains(where: { $0.isNewline && target.terminal })
         else { return .manual }
-        guard let snapshot = await Clipboard.shared.snapshot() else { return .manual }
+        guard let snapshot = await Clipboard.shared.snapshot() else {
+            log.notice("Manual copy because a previous paste is still unread")
+            return .manual
+        }
         guard let now = destination(pid: target.pid), target.matches(now) else { return away(target) }
         guard !Task.isCancelled, let change = await Clipboard.shared.place(text, replacing: snapshot, pid: target.pid)
         else {
+            log.notice("Clipboard staging stopped before posting Paste")
             return NSRunningApplication(processIdentifier: target.pid)?.isActive == false ? away(target) : .manual
         }
         // Check again after taking pasteboard ownership. Never broadcast Command-V.
