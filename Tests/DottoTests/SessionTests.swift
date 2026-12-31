@@ -235,3 +235,89 @@ private actor WindowEditor: TextDelivery {
     #expect(await field.deferred == 7)
     controller.clearPending()
 }
+
+// Codex can expose the composer as an AXGroup before its selection is ready.
+private actor Composer: TextDelivery {
+    var misses = 0
+    var calls = 0
+    var edits = 0
+    var moved = false
+    func reset(missing: Int = 0) {
+        misses = missing
+        calls = 0
+        moved = false
+    }
+    func moveCaret() { moved = true }
+    func destination(pid: pid_t) -> Destination? {
+        calls += 1
+        guard calls > misses else { return nil }
+        let item = AXUIElementCreateApplication(pid)
+        return Destination(pid: pid, window: item, field: item,
+                           selection: CFRange(location: moved ? 1 : 0, length: 0),
+                           role: kAXGroupRole, terminal: false, bundleID: "com.openai.codex", characterCount: 4)
+    }
+    func insert(_ text: String, at target: Destination?, onReturn: Bool) -> DeliveryResult {
+        guard target != nil else { return .manual }
+        edits += 1
+        return .changed
+    }
+}
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["DOTTO_TEST_WAV"] != nil))
+@MainActor func delayedComposerAndClicksDuringRecording() async throws {
+    let path = try #require(ProcessInfo.processInfo.environment["DOTTO_TEST_WAV"])
+    let file = try AVAudioFile(forReading: URL(filePath: path))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
+    try file.read(into: buffer)
+    let data = try #require(buffer.floatChannelData)
+    let samples = Array(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
+    let editor = Composer()
+    var clicks: UInt32 = 0
+    let controller = Dictation(delivery: editor, bubble: nil, frontmostPID: { 42 },
+                               inputCount: { clicks }, recorder: { Fixture(samples) })
+    try await controller.speech.prepare()
+
+    func finish() async throws {
+        controller.release()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while controller.phase != .idle && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(controller.phase == .idle)
+    }
+
+    await editor.reset(missing: 2)
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(360))
+    try await finish()
+    #expect(await editor.calls == 3)
+    #expect(await editor.edits == 1)
+    #expect(controller.pending == nil)
+
+    await editor.reset()
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(160))
+    clicks += 1
+    try await finish()
+    #expect(await editor.edits == 2)
+    #expect(controller.pending == nil)
+
+    await editor.reset()
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(160))
+    clicks += 1
+    await editor.moveCaret()
+    try await finish()
+    #expect(await editor.edits == 2)
+    #expect(controller.pending != nil)
+
+    await editor.reset(missing: 10)
+    controller.press(uid: nil)
+    try await Task.sleep(for: .milliseconds(160))
+    clicks += 1
+    await editor.reset()
+    try await finish()
+    #expect(await editor.edits == 2)
+    #expect(controller.pending != nil)
+    controller.clearPending()
+}

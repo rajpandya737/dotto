@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import os
+import OSLog
 
 // Neither a successful AX setter nor posting a key event is a delivery receipt.
 // awaitingFocus permits a later attempt because nothing has been sent yet.
@@ -131,7 +132,10 @@ actor Delivery: TextDelivery {
     private func away(_ target: Destination) -> DeliveryResult {
         guard !Task.isCancelled, target.canResume, AXIsProcessTrusted(),
               let app = NSRunningApplication(processIdentifier: target.pid),
-              !app.isTerminated, app.bundleIdentifier == target.bundleID else { return .manual }
+              !app.isTerminated, app.bundleIdentifier == target.bundleID else {
+            log.notice("Manual copy because the original editor cannot safely resume a paste")
+            return .manual
+        }
         return .awaitingFocus
     }
 
@@ -167,9 +171,20 @@ actor Delivery: TextDelivery {
 
     func insert(_ text: String, at target: Destination?, onReturn: Bool = false) async -> DeliveryResult {
         guard let target, !text.isEmpty, !Task.isCancelled else { return .manual }
-        let current = destination(pid: target.pid)
+        var current = destination(pid: target.pid)
+        // An AX timeout can temporarily hide metadata on the retained field.
+        // Retry the read, never a write, and still require an exact match.
+        if let field = current, target.sameField(as: field),
+           (target.selection != nil && field.selection == nil ||
+            target.characterCount != nil && field.characterCount == nil) {
+            do { try await Task.sleep(for: .milliseconds(70)) } catch { return .manual }
+            current = destination(pid: target.pid)
+        }
         let focused = current.map(target.matches) == true
-        if let current, target.sameField(as: current), !focused { return .manual }
+        if let current, target.sameField(as: current), !focused {
+            log.notice("Manual copy because the selection or character count no longer matches")
+            return .manual
+        }
         // A different field in the same window may mean a new tab, document
         // or chat. Do not edit it or a hidden control behind it.
         if !focused && (onReturn || !target.canEditInBackground || !leftWindow(target)) { return away(target) }
@@ -190,10 +205,14 @@ actor Delivery: TextDelivery {
         guard !Task.isCancelled, CGPreflightPostEventAccess(),
               !text.contains(where: { $0.isNewline && target.terminal })
         else { return .manual }
-        guard let snapshot = await Clipboard.shared.snapshot() else { return .manual }
+        guard let snapshot = await Clipboard.shared.snapshot() else {
+            log.notice("Manual copy because a previous paste is still unread")
+            return .manual
+        }
         guard let now = destination(pid: target.pid), target.matches(now) else { return away(target) }
         guard !Task.isCancelled, let change = await Clipboard.shared.place(text, replacing: snapshot, pid: target.pid)
         else {
+            log.notice("Clipboard staging stopped before posting Paste")
             return NSRunningApplication(processIdentifier: target.pid)?.isActive == false ? away(target) : .manual
         }
         // Check again after taking pasteboard ownership. Never broadcast Command-V.

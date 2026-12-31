@@ -7,6 +7,8 @@ final class Bubble {
     private let waveform = Waveform(frame: NSRect(x: 0, y: 0, width: 112, height: 38))
     private var timer: Timer?
     private var meter: Meter?
+    private var copyAction: (() -> Void)?
+    private var dismiss: Task<Void, Never>?
 
     init() {
         panel = NSPanel(contentRect: waveform.bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -15,6 +17,7 @@ final class Bubble {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
         panel.ignoresMouseEvents = true
         panel.level = .statusBar
         panel.isReleasedWhenClosed = false
@@ -26,6 +29,8 @@ final class Bubble {
     func show(_ meter: Meter) {
         hide()
         self.meter = meter
+        panel.contentView = waveform
+        panel.setContentSize(NSSize(width: 112, height: 38))
         waveform.reset(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         let mouse = NSEvent.mouseLocation
         if let frame = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {
@@ -52,7 +57,50 @@ final class Bubble {
         }
     }
 
+    // Stay in the same place as the waveform. A single click copies the
+    // pending words without taking keyboard focus from the editor.
+    func offerCopy(_ message: String, action: @escaping () -> Void) {
+        hide()
+        copyAction = action
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .white
+        let button = NSButton(title: "Copy Dictation", target: self, action: #selector(copyText))
+        button.bezelStyle = .rounded
+        button.refusesFirstResponder = true
+        let row = NSStackView(views: [label, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 10)
+        row.appearance = NSAppearance(named: .darkAqua)
+        row.wantsLayer = true
+        row.layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.97).cgColor
+        let size = row.fittingSize
+        row.layer?.cornerRadius = size.height / 2
+        let frame = panel.frame
+        panel.contentView = row
+        panel.setContentSize(size)
+        panel.setFrameOrigin(NSPoint(x: round(frame.midX - size.width / 2), y: frame.minY))
+        panel.ignoresMouseEvents = false
+        panel.orderFrontRegardless()
+        dismiss = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            self?.dismissOffer()
+        }
+    }
+
+    @objc private func copyText() { copyAction?() }
+
+    func dismissOffer() {
+        if copyAction != nil { hide() }
+    }
+
     func hide() {
+        dismiss?.cancel()
+        dismiss = nil
+        copyAction = nil
+        panel.ignoresMouseEvents = true
         timer?.invalidate()
         timer = nil
         meter = nil
